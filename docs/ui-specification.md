@@ -1,0 +1,269 @@
+# cameraQ UI Specification
+
+## 1. UI objective
+
+The cameraQ interface should look and behave like the control surface of a dedicated imaging appliance.
+
+It should be:
+
+- Dark, restrained, and technical
+- Readable in indoor and field environments
+- Responsive on laptop, tablet, and phone
+- Clear about system state
+- Efficient rather than decorative
+- Free of frontend-framework dependencies
+
+## 2. Frontend technology
+
+- HTML
+- CSS
+- Vanilla JavaScript
+- Fetch API
+- No React
+- No Vue
+- No TypeScript requirement
+- No npm build process
+- No client-side routing framework
+
+## 3. Primary layout
+
+The initial interface should include:
+
+- Top application header
+- Main preview area
+- Primary preview and capture controls
+- Operational tabs or panes
+- Status indicators
+- Log pane
+
+The working tabs shall be:
+
+- Camera
+- Image
+- Orientation
+- Capture Settings
+- Storage Status
+- System Status
+- Log
+
+The exact responsive arrangement may change by screen width, but the names and functions should remain stable.
+
+## 4. Header
+
+The header shall display:
+
+- cameraQ branding
+- Application version
+- Camera state
+- Power or system warning indicator
+- Connection status
+
+The product name shall be displayed as:
+
+**cameraQ**
+
+## 5. Preview area
+
+The preview area shall:
+
+- Show a neutral placeholder when preview is stopped
+- Show the browser-delivered camera preview when active
+- Show a clear error state when preview fails
+- Preserve aspect ratio
+- Avoid stretching
+- Provide a visible loading state
+- Work without a desktop preview window
+
+Primary controls near the preview:
+
+- Start Preview
+- Stop Preview
+- Capture Still
+- Start Time-lapse
+- Stop Time-lapse
+
+Controls shall be enabled or disabled based on backend state.
+
+## 6. Camera tab
+
+Display:
+
+- Camera detected
+- Camera model
+- Camera state
+- Current configured mode
+- Current resolution
+- Preview status
+
+## 7. Image tab
+
+Operational controls:
+
+- Width
+- Height
+- File format
+- JPEG quality
+- Capture Still
+
+Settings shall be loaded from the backend and saved through the backend.
+
+## 8. Orientation tab
+
+Operational controls:
+
+- Rotation selector: 0, 90, 180, 270
+- Horizontal mirror
+- Vertical mirror
+
+Changes shall affect both preview and captured output.
+
+The UI shall not simulate orientation solely with CSS.
+
+## 9. Capture Settings tab
+
+Operational controls:
+
+- Interval in seconds
+- Frame count
+- Start Time-lapse
+- Stop Time-lapse
+
+Operational status:
+
+- Job state
+- Frames captured
+- Total frames
+- Elapsed time
+- Destination folder
+- Last captured frame time
+
+## 10. Storage Status pane
+
+Display:
+
+- Storage path
+- Total space
+- Used space
+- Free space
+- Percent used
+- Warning state
+
+A horizontal utilization bar is acceptable.
+
+The display shall update automatically.
+
+## 11. System Status pane
+
+Display:
+
+- Hostname
+- Uptime
+- CPU temperature
+- CPU usage
+- Memory usage
+- Disk usage
+- Camera service state
+- Application version
+- Raspberry Pi power status
+- Raspberry Pi throttling history
+
+Warnings shall be visually distinct but not alarming when the condition is historical rather than current.
+
+## 12. Log pane
+
+Display each entry with:
+
+- Timestamp
+- Severity
+- Source
+- Message
+
+The pane shall:
+
+- Auto-refresh
+- Show newest entries clearly
+- Support scrolling
+- Preserve readability during frequent updates
+- Provide a Clear View control
+- Avoid deleting the persistent log unless explicitly implemented
+
+## 13. Interaction behavior
+
+The frontend shall:
+
+- Poll operational state at a reasonable interval
+- Treat backend state as authoritative
+- Survive page refresh
+- Restore the display from backend state
+- Show pending states while requests are active
+- Show clear success and error messages
+- Prevent duplicate button submissions
+
+Polling every one or two seconds is acceptable for v0.1.
+
+WebSockets are not required.
+
+## 14. Responsive behavior
+
+### Desktop and tablet landscape
+
+- Preview should remain prominent
+- Status and control panes may appear beside the preview
+- Logs may appear below or in a dedicated lower pane
+
+### Tablet portrait and phone
+
+- Preview should appear first
+- Controls should use large touch targets
+- Tabs or accordion panels may stack vertically
+- No function shall depend on hover
+- Horizontal scrolling should be avoided
+
+## 15. Accessibility and usability
+
+- Buttons shall have clear labels
+- Form controls shall have visible labels
+- Status shall not be communicated only by color
+- Contrast shall be sufficient
+- Touch controls shall be comfortably sized
+- Error messages shall describe the corrective action when possible
+
+## 16. Initial visual direction
+
+
+## Reference mockup
+
+The primary visual reference for the cameraQ v0.1 interface is:
+
+`docs/assets/cameraqUI.png`
+
+Use this mockup to guide:
+
+* Overall page layout
+* Preview size and prominence
+* Panel hierarchy
+* Tab placement
+* Control grouping
+* Information density
+* Dark technical appearance
+* Status presentation
+* Spacing and alignment
+
+The mockup is directional rather than a pixel-perfect requirement.
+
+Preserve the documented functionality, responsive behavior, accessibility, and backend-driven state even where the implementation must differ from the image.
+
+All controls shown in the implemented v0.1 interface must be operational. Do not create decorative controls or inactive placeholders merely to match the mockup.
+
+
+Use a restrained dark interface with:
+
+- Dark charcoal background
+- Slightly lighter panels
+- Thin borders
+- Clear typography
+- Limited accent color
+- Small status badges
+- Technical instrument-panel character
+
+Do not spend implementation effort on elaborate animation, custom icon systems, or visual effects in v0.1.
