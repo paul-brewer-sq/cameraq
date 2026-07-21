@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import io
+from typing import Any, Iterable
+
+from flask import Blueprint, Response, current_app, request, send_file, stream_with_context
+from PIL import Image
+
+from cameraq import __version__
+from cameraq.errors import CameraQError, StateConflictError
+from cameraq.runtime import RuntimeServices
+
+api = Blueprint("api", __name__, url_prefix="/api")
+_EMPTY = object()
+
+
+def services() -> RuntimeServices:
+    return current_app.extensions["cameraq_services"]
+
+
+def success(data: Any = _EMPTY, status: int = 200) -> tuple[dict[str, Any], int]:
+    return {"ok": True, "data": {} if data is _EMPTY else data}, status
+
+
+def json_body(*, required: bool = True) -> dict[str, Any]:
+    if not request.data and not required:
+        return {}
+    if not request.is_json:
+        raise CameraQError("invalid_json", "Request body must use application/json.", 400)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise CameraQError("invalid_json", "Request JSON must be an object.", 400)
+    return data
+
+
+def allow_fields(data: dict[str, Any], allowed: Iterable[str]) -> None:
+    unknown = set(data) - set(allowed)
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise CameraQError("unknown_fields", f"Unknown request fields: {names}.", 400)
+
+
+@api.get("/status")
+def application_status():
+    runtime = services()
+    camera = runtime.camera.status()
+    storage = runtime.storage.status()
+    timelapse = runtime.capture.status()
+    warnings: list[dict[str, str]] = []
+    if not camera["available"]:
+        warnings.append({"code": "camera_unavailable", "message": camera["initialization_error"] or "Camera unavailable."})
+    if storage["warning"]:
+        warnings.append({"code": "storage_warning", "message": "Available storage is below the configured threshold."})
+    return success(
+        {
+            "version": __version__,
+            "camera_state": camera["state"],
+            "preview_active": camera["preview_active"],
+            "timelapse": timelapse,
+            "active_mission": runtime.storage.active(),
+            "warnings": warnings,
+        }
+    )
+
+
+@api.get("/camera/status")
+def camera_status():
+    return success(services().camera.status())
+
+
+@api.post("/camera/preview/start")
+def preview_start():
+    return success(services().camera.start_preview())
+
+
+@api.post("/camera/preview/stop")
+def preview_stop():
+    return success(services().camera.stop_preview())
+
+
+@api.get("/camera/preview/stream")
+def preview_stream():
+    camera = services().camera
+    if not camera.preview_active:
+        raise StateConflictError("preview_inactive", "Preview is not active.")
+
+    def generate():
+        sequence = 0
+        while camera.preview_active:
+            next_sequence, frame = camera.preview_output.wait_for_frame(sequence, timeout=2)
+            if next_sequence == sequence:
+                continue
+            sequence = next_sequence
+            if frame is None:
+                continue
+            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+
+    response = Response(
+        stream_with_context(generate()), mimetype="multipart/x-mixed-replace; boundary=frame"
+    )
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
+
+@api.post("/camera/capture")
+def capture_still():
+    data = json_body(required=False)
+    allow_fields(data, {"mission_name"})
+    return success(services().capture.capture_still(data.get("mission_name")), 201)
+
+
+@api.get("/missions/active")
+def active_mission():
+    return success(services().storage.active())
+
+
+@api.post("/missions")
+def create_mission():
+    data = json_body()
+    allow_fields(data, {"name"})
+    return success(services().capture.create_mission(data.get("name")), 201)
+
+
+@api.get("/config")
+def get_config():
+    return success(services().config.get().to_dict())
+
+
+@api.put("/config/image")
+def update_image_config():
+    data = json_body()
+    allow_fields(data, {"width", "height", "format", "jpeg_quality"})
+    runtime = services()
+    candidate = runtime.config.propose_image(data)
+    runtime.update_camera_config(candidate)
+    runtime.logging.get_logger("config").info("Image configuration updated.")
+    return success(candidate.to_dict())
+
+
+@api.put("/config/orientation")
+def update_orientation_config():
+    data = json_body()
+    allow_fields(data, {"rotation", "horizontal_mirror", "vertical_mirror"})
+    runtime = services()
+    candidate = runtime.config.propose_orientation(data)
+    runtime.update_camera_config(candidate)
+    runtime.logging.get_logger("config").info("Orientation configuration updated.")
+    return success(candidate.to_dict())
+
+
+@api.put("/config/timelapse")
+def update_timelapse_config():
+    data = json_body()
+    allow_fields(
+        data,
+        {
+            "interval_seconds",
+            "duration_hours",
+            "duration_minutes",
+            "duration_seconds",
+            "frame_count",
+            "exposure_time_seconds",
+            "output_frame_rate",
+        },
+    )
+    runtime = services()
+    candidate = runtime.config.propose_timelapse(data)
+    runtime.update_non_camera_config(candidate)
+    runtime.logging.get_logger("config").info("Time-lapse configuration updated.")
+    return success(candidate.to_dict())
+
+
+@api.post("/timelapse/start")
+def timelapse_start():
+    data = json_body(required=False)
+    allow_fields(
+        data,
+        {
+            "mission_name",
+            "interval_seconds",
+            "duration_hours",
+            "duration_minutes",
+            "duration_seconds",
+            "frame_count",
+            "exposure_time_seconds",
+            "scheduled_start_at",
+        },
+    )
+    status = services().capture.start_timelapse(
+        mission_name=data.get("mission_name"),
+        interval_seconds=data.get("interval_seconds"),
+        duration_hours=data.get("duration_hours"),
+        duration_minutes=data.get("duration_minutes"),
+        duration_seconds=data.get("duration_seconds"),
+        frame_count=data.get("frame_count"),
+        exposure_time_seconds=data.get("exposure_time_seconds"),
+        scheduled_start_at=data.get("scheduled_start_at"),
+    )
+    return success(status, 201)
+
+
+@api.post("/timelapse/stop")
+def timelapse_stop():
+    return success(services().capture.stop_timelapse())
+
+
+@api.get("/timelapse/status")
+def timelapse_status():
+    return success(services().capture.status())
+
+
+@api.get("/storage/status")
+def storage_status():
+    return success(services().storage.status())
+
+
+@api.get("/captures")
+def capture_library():
+    return success(services().storage.list_captures())
+
+
+@api.get("/captures/<mission_id>/<filename>/thumbnail")
+def capture_thumbnail(mission_id: str, filename: str):
+    image_path = services().storage.capture_path(mission_id, filename)
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+        image.thumbnail((480, 320))
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=82)
+    output.seek(0)
+    response = send_file(output, mimetype="image/jpeg", max_age=0)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/captures/<mission_id>/<filename>/download")
+def capture_download(mission_id: str, filename: str):
+    image_path = services().storage.capture_path(mission_id, filename)
+    return send_file(
+        image_path,
+        mimetype="image/jpeg",
+        as_attachment=True,
+        download_name=filename,
+        conditional=True,
+    )
+
+
+@api.delete("/captures/<mission_id>/<filename>")
+def capture_delete(mission_id: str, filename: str):
+    return success(services().storage.delete_capture(mission_id, filename))
+
+
+@api.get("/system/status")
+def system_status():
+    return success(services().system.status())
+
+
+@api.get("/logs")
+def logs():
+    raw_limit = request.args.get("limit", "200")
+    try:
+        limit = int(raw_limit)
+    except ValueError as exc:
+        raise CameraQError("invalid_limit", "Log limit must be an integer.", 400) from exc
+    if not 1 <= limit <= 1000:
+        raise CameraQError("invalid_limit", "Log limit must be between 1 and 1000.", 400)
+    return success(services().logging.recent(limit))
+
+
+@api.post("/logs/clear-view")
+def clear_logs():
+    services().logging.clear_view()
+    return success()

@@ -45,6 +45,7 @@ The working tabs shall be:
 - Storage Status
 - System Status
 - Log
+- Capture Library (separate browser page)
 
 The exact responsive arrangement may change by screen width, but the names and functions should remain stable.
 
@@ -55,6 +56,7 @@ The header shall display:
 - cameraQ branding
 - Application version
 - Camera state
+- Mission state
 - Power or system warning indicator
 - Connection status
 
@@ -76,13 +78,23 @@ The preview area shall:
 
 Primary controls near the preview:
 
-- Start Preview
-- Stop Preview
+- Preview stateful button
 - Capture Still
-- Start Time-lapse
-- Stop Time-lapse
+- Time-lapse stateful button
 
-Controls shall be enabled or disabled based on backend state.
+The Preview button shall read `Start Preview` in muted red when inactive, then read
+`Stop Preview` and appear green when active. Time-lapse controls are state-driven:
+
+- Idle: `Begin Time Lapse`.
+- Scheduled: amber `Time Lapse Scheduled` status plus `Cancel Scheduled Mission`.
+- Running: blue `Time Lapse in Progress` status plus `Stop Time Lapse`.
+- Completed, canceled, or failed: `New Mission`.
+
+Status controls are not overloaded as cancel/stop buttons. Actions invalid for the
+current backend state are hidden. Each action is disabled only for its pending request
+or when unavailable. Preview and time-lapse remain independent and may both be active.
+Controls shall be restored and synchronized from polled backend state rather than local
+inference.
 
 ## 6. Camera tab
 
@@ -124,7 +136,10 @@ The UI shall not simulate orientation solely with CSS.
 Operational controls:
 
 - Interval in seconds
-- Frame count
+- Exposure Time in seconds (`0 = Auto`)
+- Mission Duration as whole Hours and Minutes
+- Fixed lens focal-length helper: 6, 8, 12, 16, or 25 mm
+- Start immediately or at a Raspberry Pi local date/time
 - Start Time-lapse
 - Stop Time-lapse
 
@@ -132,10 +147,40 @@ Operational status:
 
 - Job state
 - Frames captured
-- Total frames
+- Calculated total frames
+- Live estimated requested mission duration
+- Live estimated rendered duration at the configured planning frame rate
 - Elapsed time
+- Remaining Time
+- Estimated Completion Time (ETA), formatted in browser-local time
 - Destination folder
 - Last captured frame time
+- Scheduled start time
+- Live scheduled-start countdown
+- Raspberry Pi timezone name and UTC offset
+
+Unavailable remaining time or ETA is displayed as an em dash. Completed jobs display
+zero remaining time; cancelled, failed, and not-started jobs have no ETA.
+
+The form shall display the friendly validation message `Capture Interval must be greater
+than or equal to Exposure Time.` when that relationship is invalid. The focal-length
+helper displays `500 / (5.6 × focal length)` seconds as an informational star-trail
+guideline and never blocks a longer exposure. TODO: replace it with an IMX477-specific
+model in a later sprint.
+
+Hours must be a whole number zero or greater, minutes must be a whole number from 0 to
+59, and total Mission Duration must be greater than zero. Capture Interval must be
+greater than zero and Exposure Time must be zero or greater. Frame count is read-only and
+calculated by the backend as `max(1, floor(duration seconds / interval seconds))`.
+Estimates update on input without saving. The configured 10 fps planning rate is used for
+the rendered-duration estimate; v0.1 does not render video.
+
+When a scheduled start is chosen, the date/time field and status copy must clearly state
+that the Raspberry Pi local clock is authoritative. The UI shows the full scheduled
+local date/time and a `HH:MM:SS` countdown updated once per second. It calibrates against
+the backend `server_time`, never goes negative, shows `Starting…` at zero, and refreshes
+mission state immediately. Browser JavaScript never starts the mission. The backend
+state and timestamp must restore after refresh and synchronize across clients.
 
 ## 10. Storage Status pane
 
@@ -186,6 +231,24 @@ The pane shall:
 - Preserve readability during frequent updates
 - Provide a Clear View control
 - Avoid deleting the persistent log unless explicitly implemented
+- Make scheduled, started, canceled, stopped, completed, and failed mission events easy to identify
+
+## 12.1 Capture Library page
+
+The Capture Library is linked from the control page and displays completed still JPEGs
+newest first. Every entry includes:
+
+- Thumbnail
+- Filename
+- Capture timestamp
+- Resolution
+- File size
+- Download Original action
+- Delete action
+
+Delete requires a native browser confirmation before sending the API request. Downloads
+return the original file. The page provides no editing, zooming, annotation, or custom
+viewer, and it does not mix time-lapse frames into the still-capture list.
 
 ## 13. Interaction behavior
 
@@ -227,6 +290,19 @@ WebSockets are not required.
 - Contrast shall be sufficient
 - Touch controls shall be comfortably sized
 - Error messages shall describe the corrective action when possible
+
+## 15.1 State and action colors
+
+- Green: connected, healthy, or completed.
+- Amber: scheduled, waiting, or caution.
+- Blue: running, active, or informational.
+- Neutral gray: idle or unavailable without fault.
+- Bright/muted red: bright red is reserved for faults; normal preview-start, stop,
+  cancellation, deletion, and destructive actions use shared muted-red variables.
+
+Hover, active, keyboard focus, and disabled states shall remain visually distinct. The
+header mission badge, Mission card, Capture Settings card, and primary status area use
+the same mission-state mapping and visible text so state is never conveyed by color alone.
 
 ## 16. Initial visual direction
 

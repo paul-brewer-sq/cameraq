@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0c1115">
+    <title>cameraQ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <a class="brand" href="#preview-panel" aria-label="cameraQ home">camera<span>Q</span></a>
+        <div class="header-status">
+          <span id="connection-badge" class="status-badge neutral"><span class="status-dot"></span>Connecting</span>
+          <span id="camera-badge" class="status-badge neutral"><span class="status-dot"></span>Camera</span>
+          <span id="mission-badge" class="status-badge neutral"><span class="status-dot"></span>No Mission</span>
+          <span id="power-badge" class="status-badge neutral"><span class="status-dot"></span>Power</span>
+          <span id="version-label" class="version-label">v0.1.0</span>
+        </div>
+      </header>
+
+      <nav class="panel-nav" aria-label="cameraQ panels">
+        <button type="button" data-panel="camera-panel">Camera</button>
+        <button type="button" data-panel="image-panel">Image</button>
+        <button type="button" data-panel="orientation-panel">Orientation</button>
+        <button type="button" data-panel="capture-panel">Capture Settings</button>
+        <button type="button" data-panel="storage-panel">Storage Status</button>
+        <button type="button" data-panel="system-panel">System Status</button>
+        <button type="button" data-panel="log-panel">Log</button>
+        <a href="{{ url_for('library') }}">Capture Library</a>
+      </nav>
+
+      <main class="workspace">
+        <section class="primary-column" aria-label="Camera controls">
+          <div id="preview-panel" class="preview-panel">
+            <div class="preview-frame" id="preview-frame">
+              <img id="preview-image" alt="Live camera preview">
+              <div id="preview-placeholder" class="preview-placeholder">
+                <strong id="preview-message">Preview stopped</strong>
+                <span id="preview-detail">Camera is idle</span>
+              </div>
+              <span id="preview-resolution" class="preview-label">1280 × 720</span>
+              <span id="live-indicator" class="live-indicator" hidden><span></span>LIVE</span>
+            </div>
+            <div class="primary-controls" aria-label="Primary capture controls">
+              <button id="preview-toggle" class="button state-inactive" type="button" aria-pressed="false">Start Preview</button>
+              <button id="capture-still" class="button" type="button">Capture Still</button>
+              <div class="timelapse-actions">
+                <button id="timelapse-toggle" class="button primary" type="button">Begin Time Lapse</button>
+                <button id="timelapse-stop" class="button danger" type="button" hidden>Stop Time Lapse</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <section id="camera-panel" class="instrument-panel">
+              <div class="panel-heading">
+                <h2>Camera</h2>
+                <span id="camera-detected" class="mini-state neutral">Checking</span>
+              </div>
+              <dl class="readout-list">
+                <div><dt>Model</dt><dd id="camera-model">—</dd></div>
+                <div><dt>State</dt><dd id="camera-state">—</dd></div>
+                <div><dt>Mode</dt><dd id="camera-mode">—</dd></div>
+                <div><dt>Resolution</dt><dd id="camera-resolution">—</dd></div>
+                <div><dt>Preview</dt><dd id="camera-preview-state">Stopped</dd></div>
+                <div><dt>Capture path</dt><dd id="capture-strategy">—</dd></div>
+              </dl>
+              <p id="camera-error" class="inline-error" hidden></p>
+            </section>
+
+            <section id="image-panel" class="instrument-panel">
+              <div class="panel-heading"><h2>Image</h2></div>
+              <form id="image-form" class="control-form">
+                <label>Width <input id="image-width" name="width" type="number" min="64" max="8192" required></label>
+                <label>Height <input id="image-height" name="height" type="number" min="64" max="8192" required></label>
+                <label>Format <select id="image-format" name="format"><option value="jpeg">JPEG</option></select></label>
+                <label>JPEG quality <input id="jpeg-quality" name="jpeg_quality" type="number" min="1" max="100" required></label>
+                <button class="button form-action" type="submit">Apply Image Settings</button>
+              </form>
+            </section>
+
+            <section id="orientation-panel" class="instrument-panel">
+              <div class="panel-heading"><h2>Orientation</h2></div>
+              <form id="orientation-form" class="control-form">
+                <label>Rotation
+                  <select id="rotation" name="rotation">
+                    <option value="0">0°</option>
+                    <option value="90">90°</option>
+                    <option value="180">180°</option>
+                    <option value="270">270°</option>
+                  </select>
+                </label>
+                <label class="toggle-row"><span>Horizontal mirror</span><input id="horizontal-mirror" name="horizontal_mirror" type="checkbox"></label>
+                <label class="toggle-row"><span>Vertical mirror</span><input id="vertical-mirror" name="vertical_mirror" type="checkbox"></label>
+                <button class="button form-action" type="submit">Apply Orientation</button>
+              </form>
+            </section>
+          </div>
+        </section>
+
+        <aside class="status-rail" aria-label="Operational status">
+          <section id="mission-panel" class="instrument-panel compact-panel state-neutral">
+            <div class="panel-heading"><h2>Mission</h2><span id="mission-state" class="mini-state neutral">None</span></div>
+            <div id="mission-active" class="mission-active">No active mission</div>
+            <form id="mission-form" class="inline-form">
+              <label class="sr-only" for="mission-name">Mission name</label>
+              <input id="mission-name" name="name" maxlength="100" placeholder="Mission name" required>
+              <button class="button" type="submit">New Mission</button>
+            </form>
+          </section>
+
+          <section id="capture-panel" class="instrument-panel compact-panel state-neutral">
+            <div class="panel-heading"><h2>Capture Settings</h2><span id="job-state" class="mini-state neutral">Idle</span></div>
+            <form id="timelapse-form" class="control-form two-column">
+              <label>Capture Interval (seconds) <input id="interval-seconds" name="interval_seconds" type="number" min="0.1" max="86400" step="0.1" required></label>
+              <label>Exposure Time (seconds) <input id="exposure-time-seconds" name="exposure_time_seconds" type="number" min="0" max="86400" step="0.1" required></label>
+              <p class="field-help">0 = Auto. Capture Interval must be greater than or equal to Exposure Time.</p>
+              <fieldset class="duration-fields">
+                <legend>Mission Duration</legend>
+                <label>Hours <input id="duration-hours" name="duration_hours" type="number" min="0" step="1" required></label>
+                <label>Minutes <input id="duration-minutes" name="duration_minutes" type="number" min="0" max="59" step="1" required></label>
+              </fieldset>
+              <dl class="mission-estimates" aria-live="polite">
+                <div><dt>Estimated frames</dt><dd id="estimated-frames">—</dd></div>
+                <div><dt>Estimated mission duration</dt><dd id="estimated-capture-duration">—</dd></div>
+                <div><dt>Estimated video duration</dt><dd id="estimated-video-duration">—</dd></div>
+              </dl>
+              <label>Lens focal length
+                <select id="focal-length" name="focal_length">
+                  <option value="6">6 mm</option>
+                  <option value="8">8 mm</option>
+                  <option value="12">12 mm</option>
+                  <option value="16">16 mm</option>
+                  <option value="25">25 mm</option>
+                </select>
+              </label>
+              <p id="exposure-recommendation" class="field-help recommendation"></p>
+              <label>Mission start
+                <select id="start-mode" name="start_mode">
+                  <option value="immediate">Start immediately</option>
+                  <option value="scheduled">Start at specified local date and time</option>
+                </select>
+              </label>
+              <label id="scheduled-start-label" hidden>Scheduled start <input id="scheduled-start-at" name="scheduled_start_at" type="datetime-local" step="1"></label>
+              <p id="timelapse-validation" class="inline-error" hidden></p>
+              <button class="button form-action" type="submit">Save Capture Settings</button>
+            </form>
+            <dl class="readout-list job-readout">
+              <div><dt>Progress</dt><dd id="job-progress">0 / 0</dd></div>
+              <div><dt>Elapsed</dt><dd id="job-elapsed">0s</dd></div>
+              <div><dt>Scheduled start</dt><dd id="job-scheduled-start">—</dd></div>
+              <div><dt>Starts in</dt><dd id="job-starts-in">—</dd></div>
+              <div><dt>Appliance clock</dt><dd id="job-local-clock">Raspberry Pi local time</dd></div>
+              <div><dt>Remaining Time</dt><dd id="job-remaining">—</dd></div>
+              <div><dt>Estimated Completion Time (ETA)</dt><dd id="job-eta">—</dd></div>
+              <div><dt>Last frame</dt><dd id="job-last-frame">—</dd></div>
+              <div><dt>Destination</dt><dd id="job-destination">—</dd></div>
+            </dl>
+            <div class="progress-track" aria-label="Time-lapse progress"><span id="job-progress-bar"></span></div>
+          </section>
+
+          <section id="storage-panel" class="instrument-panel compact-panel">
+            <div class="panel-heading"><h2>Storage Status</h2><span id="storage-state" class="mini-state neutral">Checking</span></div>
+            <div id="storage-path" class="path-readout">—</div>
+            <div class="progress-track storage-track" aria-label="Storage utilization"><span id="storage-progress"></span></div>
+            <dl class="readout-list inline-readouts">
+              <div><dt>Total</dt><dd id="storage-total">—</dd></div>
+              <div><dt>Used</dt><dd id="storage-used">—</dd></div>
+              <div><dt>Free</dt><dd id="storage-free">—</dd></div>
+              <div><dt>Utilized</dt><dd id="storage-percent">—</dd></div>
+            </dl>
+          </section>
+
+          <section id="system-panel" class="instrument-panel compact-panel">
+            <div class="panel-heading"><h2>System Status</h2><span id="system-state" class="mini-state neutral">Checking</span></div>
+            <dl class="readout-list inline-readouts">
+              <div><dt>Hostname</dt><dd id="system-hostname">—</dd></div>
+              <div><dt>Uptime</dt><dd id="system-uptime">—</dd></div>
+              <div><dt>CPU temperature</dt><dd id="system-temperature">—</dd></div>
+              <div><dt>CPU</dt><dd id="system-cpu">—</dd></div>
+              <div><dt>Memory</dt><dd id="system-memory">—</dd></div>
+              <div><dt>Disk</dt><dd id="system-disk">—</dd></div>
+              <div><dt>Camera service</dt><dd id="system-camera">—</dd></div>
+              <div><dt>Power</dt><dd id="system-power">—</dd></div>
+            </dl>
+          </section>
+
+          <section id="log-panel" class="instrument-panel compact-panel log-panel">
+            <div class="panel-heading">
+              <h2>Log</h2>
+              <button id="clear-log" class="text-button" type="button">Clear View</button>
+            </div>
+            <div id="log-entries" class="log-entries" role="log" aria-live="polite"></div>
+          </section>
+        </aside>
+      </main>
+
+      <footer class="app-footer">
+        <span>cameraQ</span><span id="footer-hostname">Hostname: —</span><span id="footer-load">CPU: — &nbsp; RAM: —</span>
+      </footer>
+    </div>
+    <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0c1115">
+    <title>Capture Library · cameraQ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='library.js') }}" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <a class="brand" href="{{ url_for('index') }}" aria-label="cameraQ controls">camera<span>Q</span></a>
+        <div class="header-status">
+          <span class="version-label">Capture Library</span>
+          <a class="button compact-button" href="{{ url_for('index') }}">Back to Camera</a>
+        </div>
+      </header>
+
+      <main class="library-workspace">
+        <section class="library-heading">
+          <div>
+            <h1>Capture Library</h1>
+            <p>Original JPEG still captures, newest first.</p>
+          </div>
+          <button id="refresh-library" class="button" type="button">Refresh</button>
+        </section>
+        <p id="library-message" class="library-message">Loading captures…</p>
+        <div id="capture-library" class="capture-library" aria-live="polite"></div>
+      </main>
+
+      <footer class="app-footer">
+        <span>cameraQ</span><span>Original files are downloaded without modification.</span>
+      </footer>
+    </div>
+    <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

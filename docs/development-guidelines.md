@@ -64,6 +64,10 @@ Do not add:
 
 ## 6. Logging
 
+Persistent and browser-visible logging remains enabled at `INFO` and above. Terminal
+logging is reserved for `WARNING` and above, and routine Werkzeug access requests are
+suppressed. Significant failures must retain their exception tracebacks.
+
 Log at minimum:
 
 - Application startup
@@ -73,6 +77,8 @@ Log at minimum:
 - Preview start and stop
 - Still capture
 - Time-lapse start
+- Time-lapse scheduling with the formatted local start time
+- Scheduled-to-running transition and pre-start cancellation
 - Each captured time-lapse frame at an appropriate level
 - Time-lapse stop, completion, cancellation, or failure
 - Storage warnings
@@ -85,6 +91,7 @@ Log at minimum:
 Provide focused tests for:
 
 - Configuration validation
+- Mission hours/minutes conversion and automatic frame-count calculation
 - Mission naming
 - Unique filename generation
 - Storage status
@@ -92,8 +99,17 @@ Provide focused tests for:
 - Orientation validation
 - Time-lapse scheduler
 - Job stop behavior
+- Immediate and future scheduled mission starts
+- Scheduled-to-running transition, cancellation, persistence, and duplicate prevention
+- Backend clock data, browser countdown contract, refresh, and multi-client state
+- State-driven action visibility and status-bar mission-state mapping
+- Exposure interval validation and mission metadata
+- Capture Library listing, original download, and confirmed-delete API behavior
 - API responses using the mock backend
 - Application startup without a physical camera
+
+Scheduled-time tests shall use the capture service's injectable clock and explicitly wake
+the scheduler; the suite shall not wait for real-world appointment times.
 
 Tests shall not require waiting through real capture intervals.
 

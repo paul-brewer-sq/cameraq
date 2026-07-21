@@ -85,6 +85,7 @@ The Camera Service shall:
 - Report camera state
 - Start and stop preview
 - Capture still frames
+- Apply per-time-lapse manual exposure and restore automatic exposure afterward
 - Provide preview frames to the web layer
 - Coordinate exclusive camera operations
 
@@ -119,8 +120,10 @@ The Capture Service shall:
 - Maintain job status
 - Prevent conflicting operations
 - Record timestamps and frame counts
+- Convert requested mission hours/minutes into seconds and calculate frame count
 - Log capture events
 - Write mission metadata
+- Persist optional scheduled starts and start them from a backend scheduler
 
 Long-running jobs shall not block Flask request threads.
 
@@ -137,6 +140,8 @@ The Storage Service shall:
 - Provide low-space warnings
 - Prevent accidental overwrite
 - Report active storage path
+- Restore persisted scheduled mission metadata at startup
+- List, resolve, and delete original still JPEGs for the Capture Library
 
 ### 4.5 System service
 
@@ -160,6 +165,10 @@ The Logging Service shall:
 - Use Python logging
 - Write persistent logs to disk
 - Retain a bounded in-memory buffer for browser display
+- Keep routine `INFO` events in the persistent and browser destinations
+- Send only `WARNING` and more severe application records to the terminal
+- Suppress routine Werkzeug access records while retaining Werkzeug errors
+- Suppress routine Picamera2/libcamera diagnostics while retaining native errors
 - Include timestamp, severity, source, and message
 - Be safe for use from background threads
 - Expose recent entries through the API
@@ -196,12 +205,16 @@ Suggested time-lapse job state:
 
 ```text
 not_started
+scheduled
 running
 stopping
 completed
 cancelled
 failed
 ```
+
+`not_started` is the v0.1 API's idle value. Scheduled and running are mutually exclusive
+active states. The British spelling `cancelled` is retained for API compatibility.
 
 State shall be returned through the API and rendered by the frontend.
 
@@ -233,18 +246,41 @@ Invalid values shall not be silently accepted.
 
 Each capture session shall have a mission directory and metadata file.
 
+A capture session is exactly one still request or one time-lapse run. Capture actions
+always allocate a new mission and never append media to a terminal mission. Each new
+mission begins at `frame_000001.jpg`. Still missions transition from `running` to
+`completed` or `failed`; time-lapse missions transition from `running` to `completed`,
+`cancelled`, or `failed`.
+
 Suggested mission metadata fields:
 
 ```json
 {
   "mission_id": "2026-07-14_083012_tide-test",
   "created_at": "2026-07-14T08:30:12-04:00",
+  "mission_type": "timelapse",
+  "scheduled_start_at": null,
+  "started_at": "2026-07-14T08:30:12-04:00",
+  "ended_at": null,
+  "cancelled_at": null,
   "status": "running",
+  "requested_duration_seconds": 3600.0,
+  "requested_duration_hours": 1,
+  "requested_duration_minutes": 0,
+  "capture_span_seconds": 3540.0,
+  "actual_duration_seconds": null,
+  "capture_interval_seconds": 60.0,
+  "exposure_time_seconds": 0.0,
+  "resolution": {"width": 4056, "height": 3040},
+  "requested_frame_count": 60,
+  "calculated_requested_frame_count": 60,
+  "frame_count": 1,
   "camera": {},
   "image_settings": {},
   "orientation": {},
   "capture_settings": {},
   "frames_captured": 0,
+  "final_mission_state": null,
   "storage_path": "",
   "errors": []
 }
@@ -285,3 +321,94 @@ Shutdown shall:
 - Release the camera
 - Flush logs
 - Exit cleanly
+
+## 12. v0.1 implementation decisions
+
+The implemented package keeps the documented service boundaries while using a smaller route layout:
+
+```text
+src/cameraq/
+├── __main__.py
+├── app.py
+├── runtime.py
+├── config.py
+├── errors.py
+├── logging_service.py
+├── api/routes.py
+├── camera/
+│   ├── base.py
+│   ├── service.py
+│   ├── preview.py
+│   ├── orientation.py
+│   ├── picamera2_backend.py
+│   └── mock_backend.py
+├── capture/service.py
+├── storage/service.py
+├── system/service.py
+├── templates/index.html
+└── static/
+    ├── app.js
+    └── styles.css
+```
+
+`RuntimeServices` is the composition root and owns shutdown order. Flask routes remain thin and obtain the single service graph from the application extensions. The Flask development reloader is disabled, and multi-process WSGI execution is unsupported because it would create multiple camera owners.
+
+Configuration and mission metadata are written to temporary files in their destination directories, flushed, and atomically replaced. The capture service writes camera output to a temporary media path and moves it into its final unique name only after a nonempty capture succeeds.
+
+The real camera backend uses a full-resolution main stream and a lower-resolution MJPEG preview stream where supported. Preview clients share one encoder and latest-frame condition buffer. Browser disconnects do not instantiate or release camera objects.
+
+The validated PiSP/IMX477 pipeline handles 0-degree, 180-degree, horizontal-mirror, and vertical-mirror transforms in hardware. Transpose-based 90-degree and 270-degree modes use a YUV preview stream transformed with Pillow and an RGB main stream captured and saved once through Pillow. Status reports the final, transposed dimensions and the active capture strategy.
+
+Time-lapse planning stores requested duration as seconds, exposes whole hours/minutes,
+and calculates frames with `max(1, floor(duration / interval))`. The first frame remains
+scheduled at elapsed time zero, preserving existing capture cadence while ensuring the
+last frame is not later than the requested window. The separate capture span is
+`(calculated frames - 1) × interval` and continues to drive running ETA/remaining-time
+semantics. Legacy frame-count settings are converted to `frame_count × interval`.
+
+Time-lapse jobs use one daemon worker, stop/wake events, monotonic capture deadlines, and
+atomic status snapshots. Immediate starts use the worker directly. Scheduled starts use
+the same worker to wait against Raspberry Pi local system time before taking the lock and
+transitioning to capture, preventing duplicate starts across browser clients. The
+backend derives nonnegative remaining time from the active schedule and reports absolute,
+offset-aware scheduled/start/completion timestamps plus the current backend timestamp.
+Browsers format those values, calibrate a one-second display countdown, and refresh at
+zero without owning the schedule.
+
+Mission JSON is the persistence boundary. `StorageService` restores the latest active
+mission on startup, and `CaptureService` recreates a waiting scheduler for a persisted
+`scheduled` mission. If the scheduled time passed while the application was stopped, the
+worker begins after startup. Graceful shutdown wakes a scheduled worker without changing
+the persisted mission. Running captures are not resumable because camera pipeline and
+monotonic deadline state cannot be reconstructed; startup marks an interrupted running
+mission `failed` while retaining its frames.
+
+Schema version 3 retains schema-v2 timing and frame-count field names and adds requested
+duration hours/minutes, an explicit calculated requested frame count, output planning
+rate, and final mission state. This is an additive compatibility change. New Mission
+creation is the backend-authoritative terminal-to-idle transition for the time-lapse UI.
+
+Frontend actions are rendered from polled backend state. Scheduled and running states
+use non-action status controls with separate cancel/stop actions; terminal states expose
+New Mission. Mission tones are shared by the header, Mission card, Capture Settings card,
+and primary status area. Shared CSS variables provide muted red normal/destructive
+actions while bright red remains reserved for failures.
+
+Manual exposure is a normal `TimelapseConfig` field. At mission start `CameraService`
+asks the backend to disable AE and set `ExposureTime` and `FrameDurationLimits`; zero
+keeps AE enabled. Mission completion, cancellation, failure, and shutdown restore AE.
+The mock backend records the same setting without introducing real capture delays.
+
+Saved captures share `image.jpeg_quality`. The shipped value is `100`; Picamera2 receives
+it through its quality option, while Pillow receives it in software-orientation and mock
+save calls. Lower preview-stream quality remains independent of capture quality.
+
+The Capture Library is a read/list/delete view over existing still mission folders, not a
+second media store. It generates thumbnails in memory, streams original JPEG paths for
+download, and validates mission and filename path components before access. Deletion
+updates the original mission's frame counters atomically. Time-lapse frames are excluded.
+
+Mission storage maintains one process-local current mission pointer, but capture actions
+never reuse it. Terminal mission folders are historical records, and the storage layer
+rejects any attempt to allocate another frame in a completed, cancelled, or failed
+mission.

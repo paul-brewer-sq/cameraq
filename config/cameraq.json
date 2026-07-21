@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "backend": "real",
+  "storage_path": "data/missions",
+  "image": {
+    "width": 4056,
+    "height": 3040,
+    "format": "jpeg",
+    "jpeg_quality": 100
+  },
+  "orientation": {
+    "rotation": 0,
+    "horizontal_mirror": false,
+    "vertical_mirror": false
+  },
+  "timelapse": {
+    "interval_seconds": 15.0,
+    "duration_seconds": 25200.0,
+    "duration_hours": 7,
+    "duration_minutes": 0,
+    "exposure_time_seconds": 10.0,
+    "output_frame_rate": 10,
+    "calculated_frame_count": 1680,
+    "capture_span_seconds": 25185.0,
+    "estimated_video_duration_seconds": 168.0,
+    "frame_count": 1680
+  },
+  "preview": {
+    "width": 1280,
+    "height": 720,
+    "fps": 10
+  },
+  "low_storage_warning_threshold_bytes": 1073741824
+}

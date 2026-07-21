@@ -27,11 +27,11 @@ The initial release should be:
 5. Start live preview.
 6. Set image and orientation options.
 7. Capture a still image.
-8. Configure a time-lapse.
-9. Start the time-lapse.
-10. Monitor frame count, elapsed time, storage, and logs.
+8. Configure capture interval, exposure, and mission duration; review the derived frame and video-duration estimates.
+9. Start the time-lapse immediately or schedule it using Raspberry Pi local time.
+10. Monitor scheduled local time/countdown, mission state, frame count, elapsed time, storage, and logs.
 11. Stop the capture or allow it to finish.
-12. Locate the resulting files in a mission folder.
+12. Retrieve original still JPEGs from the Capture Library or locate all media in its mission folder.
 
 ## Product principles
 

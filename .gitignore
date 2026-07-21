@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+build/
+dist/
+
+config/cameraq.local.json
+data/missions/*
+!data/missions/.gitkeep
+logs/*
+!logs/.gitkeep
+

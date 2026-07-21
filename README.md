@@ -1,74 +1,212 @@
 # cameraQ
 
-cameraQ is an open-source Raspberry Pi imaging appliance for field photography, time-lapse, astronomy, wildlife, and future UAV applications.
+cameraQ is an open-source Raspberry Pi imaging appliance for field photography, time-lapse, astronomy, wildlife, and future UAV applications. A Python backend owns the camera, capture jobs, mission storage, configuration, system monitoring, and logs. The browser is its control surface.
 
-The first release focuses on a small, complete vertical slice:
+cameraQ v0.1 provides:
 
-- Browser-based live preview
-- Start and stop preview
-- Still-image capture
-- Simple time-lapse capture
-- Camera, image, orientation, capture, storage, system, and log panels
-- Operational system and storage status
-- Clear application logging
-- Local storage in mission-oriented folders
+- Browser-based MJPEG preview with a backend-driven stateful control
+- JPEG still capture
+- Nonblocking, interruptible time-lapse capture with duration-based planning, manual exposure, scheduled local-time start, countdown, remaining time, and ETA
+- Image and orientation settings shared by preview and saved media
+- One timestamped mission per still capture or time-lapse run
+- Browser Capture Library for downloading or deleting original still JPEGs
+- Storage, Raspberry Pi system, power, and throttling status
+- Persistent application logs and a bounded browser log view
+- Explicit mock-camera mode for development without hardware
 
-cameraQ is intended to run directly on Raspberry Pi hardware and be controlled from a browser on a laptop, tablet, or phone.
+## Platform
 
-## Initial technology stack
+The supported hardware target is Raspberry Pi OS with Python 3, Picamera2, and one Raspberry Pi camera. The validated system is a Raspberry Pi 5 with an IMX477 HQ camera, Debian 13, Python 3.13.5, and Picamera2 0.3.36.
 
-- Raspberry Pi OS
-- Python 3
-- Picamera2
-- Flask
-- Vanilla HTML, CSS, and JavaScript
-- JSON configuration
-- Local filesystem storage
-- No frontend build chain
-- No database
-- No Docker
-- No OpenCV in v0.1
+There is no frontend build, Node runtime, database, Docker container, OpenCV dependency, cloud service, or authentication layer.
 
-## Product principle
+## Install
 
-cameraQ is a camera appliance, not merely a web page attached to a camera.
+Prefer Raspberry Pi OS/Debian packages so Picamera2 and its native libcamera bindings remain compatible:
 
-The backend owns camera state, capture jobs, storage, configuration, system monitoring, and logs. The browser is a client of those services.
-
-## Repository layout
-
-```text
-cameraq/
-├── README.md
-├── docs/
-│   ├── product-definition.md
-│   ├── v0.1-requirements.md
-│   ├── architecture.md
-│   ├── ui-specification.md
-│   ├── api-contract.md
-│   └── development-guidelines.md
-└── prompts/
-    └── 001-bootstrap-v0.1.md
+```bash
+sudo apt update
+sudo apt install python3-flask python3-picamera2 python3-pil \
+  python3-psutil python3-simplejpeg python3-pytest
 ```
 
-## v0.1 success criteria
+The repository can run directly without installing the `cameraq` package.
 
-A user can:
+## Run
 
-1. Boot the Raspberry Pi.
-2. Start cameraQ with one command.
-3. Open the cameraQ browser interface.
-4. See camera, storage, and system status.
-5. Start and stop live preview.
-6. Adjust orientation and image settings.
-7. Capture a still image.
-8. Configure and run a simple time-lapse.
-9. Monitor capture progress and logs.
-10. Find captured media in a clearly named mission folder.
+Real camera mode is the default:
+
+```bash
+./run-cameraq.sh
+```
+
+Explicit mock mode:
+
+```bash
+./run-cameraq.sh --mock
+```
+
+The equivalent module command is:
+
+```bash
+PYTHONPATH=src python3 -m cameraq
+```
+
+Open `http://cameraq.local:8080/` or `http://<raspberry-pi-address>:8080/`. Options include `--host`, `--port`, `--config`, and `--mock`.
+
+The Flask development reloader is always disabled. Run only one cameraQ process because the process owns the single camera instance.
+
+Routine HTTP access records, normal application events, and low-level camera startup
+diagnostics are intentionally quiet in the terminal. Warnings and failures that may need
+operator attention continue to appear there, including tracebacks when available.
+
+## Test
+
+```bash
+PYTHONPATH=src python3 -m pytest -q
+```
+
+Tests use the mock backend and temporary storage; they do not require a physical camera or real capture delays.
+
+## Runtime Data
+
+- Configuration: `config/cameraq.json`
+- Captured missions: `data/missions/`
+- Persistent log: `logs/cameraq.log`
+
+The persistent log and browser Log pane retain normal `INFO` events such as preview
+changes, captures, time-lapse progress, configuration updates, and application lifecycle
+events. Clearing the browser view does not delete `logs/cameraq.log`.
+
+A mission contains metadata and uniquely numbered JPEGs:
+
+```text
+data/missions/2026-07-14_130952_full-resolution/
+├── mission.json
+├── images/
+│   ├── frame_000001.jpg
+│   └── frame_000002.jpg
+└── logs/
+```
+
+Configuration and mission metadata use atomic file replacement. Captured media is never overwritten.
+
+Each `Capture Still` request creates a dedicated `still` mission containing one
+`frame_000001.jpg`. Each `Start Time-lapse` request creates a dedicated `timelapse`
+mission whose numbering also begins at `frame_000001.jpg`. Completed, cancelled, and
+failed missions are retained as immutable capture records and are never reused for new
+media. Mission metadata records the mission type, start/end timestamps, terminal status,
+frame count, settings, storage path, and errors.
+
+Mission metadata uses schema version 3 and records the mission name and type, explicit
+status, creation/scheduled/actual start/end/cancellation times, requested duration in
+seconds and hours/minutes, capture span, interval, exposure, calculated requested and
+actual frame counts, final mission state, resolution, camera and orientation settings,
+storage path, and errors. Fields that do not apply are `null`. Schema-v2 field names such as
+`requested_frame_count`, `frame_count`, `frames_captured`, `started_at`, and `ended_at`
+remain available.
+
+## Time-Lapse Workflow
+
+The primary Capture Settings inputs are Capture Interval in seconds, Exposure Time in
+seconds, and Mission Duration as whole hours and minutes. `0` exposure keeps automatic
+exposure; a positive value applies manual exposure for the time-lapse and automatic
+exposure is restored afterward. Capture Interval must be greater than zero and greater
+than or equal to Exposure Time. Mission Duration must be greater than zero, with minutes
+between 0 and 59.
+
+Frame count is derived by the backend:
+
+```text
+calculated frames = max(1, floor(requested duration seconds / capture interval seconds))
+```
+
+cameraQ captures the first frame immediately and spaces later frames by the interval.
+The floor rule prevents the final scheduled frame from falling after the requested
+window. For example, 40 minutes at 20 seconds produces 120 frames; the last frame is
+scheduled at 39 minutes 40 seconds. The UI updates the calculated count and requested
+mission duration live. It also estimates rendered duration using the configured planning
+rate (10 fps by default); cameraQ does not render a video in v0.1.
+
+A time-lapse can begin immediately or at a future Raspberry Pi local date and time.
+Scheduled missions are written to `mission.json` before the API returns. The backend
+scheduler—not a browser timer—starts the mission, and polling restores the same state in
+every browser. The scheduled local date/time is accompanied by a once-per-second browser
+countdown calibrated from the backend clock. At zero the browser shows `Starting…` and
+refreshes status; it never triggers the capture.
+
+The primary area is state-driven: idle shows `Begin Time Lapse`; scheduled shows `Time
+Lapse Scheduled` plus `Cancel Scheduled Mission`; running shows `Time Lapse in Progress`
+plus `Stop Time Lapse`; and completed, canceled, or failed shows `New Mission`. Invalid
+actions are hidden. Mission state also appears in the header and uses the same neutral,
+amber, blue, green, or error treatment as the Mission and Capture Settings cards. Normal
+stop, cancel, preview-start, and delete buttons use a muted red; bright red is reserved
+for faults.
+
+Mission event logs use consistent local date/time formatting for scheduling, scheduled
+start, cancellation, running stop, completion, and failure. Routine status polling does
+not create user-facing log entries.
+
+The status area shows the Raspberry Pi timezone name and UTC offset. A browser's
+`datetime-local` value is intentionally interpreted as wall-clock time on the Raspberry
+Pi, even when the browser is in another timezone.
+
+The focal-length helper offers fixed 6, 8, 12, 16, and 25 mm choices. Its informational
+recommendation uses a simple crop-factor version of the 500 rule:
+
+```text
+recommended maximum seconds = 500 / (5.6 × focal length in mm)
+```
+
+It never limits exposure input. TODO: replace this approximation with a more accurate
+IMX477-specific model that accounts for pixel pitch, sensor position, and acceptable
+trail size.
+
+## JPEG Quality
+
+Still captures and time-lapse frames use JPEG only. The shipped configuration selects
+quality `100`, the highest setting accepted by both Picamera2 and Pillow in the current
+stack. It is configured at `image.jpeg_quality` in `config/cameraq.json`, applied to
+Picamera2 through `Picamera2.options["quality"]`, and passed to Pillow for the software
+orientation and mock-camera save paths. Preview JPEGs use separate lower quality values
+because they are transient stream frames, not saved captures.
+
+## Capture Library
+
+Open **Capture Library** from the control-page navigation or visit `/library`. Completed
+still-capture JPEGs are listed newest first with a thumbnail, filename, capture time,
+resolution, and size. **Download Original** returns the stored JPEG unchanged. **Delete**
+requires browser confirmation and removes only that original still image; cameraQ does
+not provide image editing, annotation, zoom, or a custom viewer. Time-lapse frames remain
+organized in their mission folders and are not listed in this still-capture library.
+
+## Camera Behavior
+
+cameraQ prefers an IMX477-validated dual-stream configuration: a full-resolution main stream for capture and a lower-resolution YUV stream for MJPEG preview. Preview can remain active during still and time-lapse capture.
+
+The PiSP pipeline reliably applies 0-degree, 180-degree, and mirror transforms in hardware. On the validated IMX477, transpose-based hardware transforms did not preserve correct 90-degree and 270-degree semantics. cameraQ therefore rotates those preview frames and RGB still frames with Pillow. This produces consistent portrait preview and captured output but uses more CPU and memory.
+
+Real-backend initialization failures remain visible as `camera_state=unavailable`. cameraQ never silently substitutes the mock camera.
+
+## Operational Limits
+
+- Scheduled time-lapse state is persisted and restored after browser or application restart. If its start time passed while cameraQ was offline, it starts when the application returns.
+- The countdown uses backend clock calibration but can still be briefly affected by network latency; the backend remains authoritative and `Starting…` may appear while scheduler state catches up.
+- Mission duration accepts whole minutes in the UI. Sub-minute duration remains accepted only through legacy/internal duration or frame-count compatibility paths.
+- Rendered video duration is an estimate at the configured planning frame rate; v0.1 does not create an MP4 or other video file.
+- An already-running time-lapse is not resumable after application restart or power loss; startup marks an interrupted running mission failed. Completed frames remain on disk.
+- Only one cameraQ process is supported. Filesystem persistence prevents duplicate starts among browser clients connected to that process, but is not a distributed multi-process lock.
+- Long exposure availability and accuracy remain subject to the camera sensor and libcamera control limits. Unsupported values fail the mission with a logged camera error.
+- The interface has no authentication and should be exposed only on a trusted local network.
+- The included Flask server is sufficient for the v0.1 local appliance workflow, but it is not a hardened internet-facing server.
+- Only one time-lapse or serialized capture operation can run at a time.
+- Full-resolution preview/capture load can trigger Raspberry Pi thermal limits without adequate cooling. cameraQ reports this condition but does not control enclosure cooling.
+- Other applications, including camera sessions left open in Thonny, can prevent cameraQ from acquiring the camera.
+
+See [hardware-validation.md](docs/hardware-validation.md) for the Raspberry Pi and IMX477 results.
 
 ## Naming
 
 - Product display name: **cameraQ**
-- Repository name: `cameraq`
-- Python package name: `cameraq`
+- Repository and Python package: `cameraq`
 - Default hostname: `cameraq`
