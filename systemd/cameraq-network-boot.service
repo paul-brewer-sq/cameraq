@@ -1,0 +1,18 @@
+[Unit]
+Description=Restore the selected cameraQ network mode at boot
+Documentation=file:///usr/local/share/doc/cameraq/NETWORK_MODES.md
+After=NetworkManager.service
+Wants=NetworkManager.service
+Before=network-online.target
+ConditionPathExists=/var/lib/cameraq-network-mode/desired-mode
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cameraq-mode __boot
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cameraq-network-mode
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=cameraQ automatic network rollback
+Documentation=file:///usr/local/share/doc/cameraq/NETWORK_RECOVERY.md
+After=NetworkManager.service
+Wants=NetworkManager.service
+ConditionPathExists=/run/cameraq-network-mode/rollback.state
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cameraq-mode __rollback
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cameraq-network-mode

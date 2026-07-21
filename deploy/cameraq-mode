@@ -1,0 +1,1293 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+readonly CONFIG_FILE="/etc/cameraq/network-mode.conf"
+readonly LOG_FILE="/var/log/cameraq-network-mode.log"
+readonly RUNTIME_DIR="/run/cameraq-network-mode"
+readonly PERSISTENT_DIR="/var/lib/cameraq-network-mode"
+readonly DESIRED_MODE_FILE="$PERSISTENT_DIR/desired-mode"
+readonly TRANSITION_STATE_FILE="$RUNTIME_DIR/transition.state"
+readonly ROLLBACK_STATE_FILE="$RUNTIME_DIR/rollback.state"
+readonly RESULT_FILE="$RUNTIME_DIR/last-result"
+readonly LOCK_FILE="/run/lock/cameraq-network-mode.lock"
+readonly ROLLBACK_SERVICE="cameraq-network-rollback.service"
+readonly ROLLBACK_TRIGGER="cameraq-network-rollback-trigger"
+readonly TRANSITION_UNIT_PREFIX="cameraq-network-transition@"
+
+readonly EXIT_USAGE=2
+readonly EXIT_CONFIG=3
+readonly EXIT_CONFLICT=4
+readonly EXIT_ROLLED_BACK=5
+readonly EXIT_ROLLBACK_FAILED=6
+
+DEV_CONNECTION="SpatialQ"
+FIELD_CONNECTION="cameraQ-Hotspot"
+FIELD_SSID="cameraQ"
+FIELD_IP="10.42.0.1"
+FIELD_PREFIX_LENGTH="24"
+DEV_TIMEOUT_SECONDS="60"
+FIELD_TIMEOUT_SECONDS="45"
+WIFI_INTERFACE="wlan0"
+CAMERAQ_SERVICE="cameraq.service"
+NGINX_SERVICE="nginx.service"
+AVAHI_SERVICE="avahi-daemon.service"
+DHCP_SERVICE="cameraq-dhcp.service"
+DNS_TEST_HOST_1="github.com"
+DNS_TEST_HOST_2="deb.debian.org"
+HTTPS_TEST_URL_1="https://github.com/"
+HTTPS_TEST_URL_2="https://deb.debian.org/"
+
+CONFIG_ERRORS=()
+REQUESTED_MODE="none"
+VALIDATION_REASON=""
+VERIFY_PASS=0
+VERIFY_WARN=0
+VERIFY_FAIL=0
+
+usage() {
+    cat <<'EOF'
+Usage:
+  sudo cameraq-mode dev
+  sudo cameraq-mode field
+  cameraq-mode status
+  cameraq-mode verify
+  cameraq-mode dev --dry-run
+  cameraq-mode field --dry-run
+
+Commands:
+  dev       Join the configured development Wi-Fi with automatic Field rollback.
+  field     Activate the cameraQ hotspot.
+  status    Report the detected mode, network, and service state (read-only).
+  verify    Run a read-only PASS/WARN/FAIL preflight for both modes.
+
+Options:
+  --dry-run  Verify a requested transition without changing connections or services.
+  -h, --help Show this help text.
+EOF
+}
+
+trim() {
+    local value=$1
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+set_config_value() {
+    local key=$1
+    local value=$2
+
+    case "$key" in
+        DEV_CONNECTION|FIELD_CONNECTION|FIELD_SSID|FIELD_IP|FIELD_PREFIX_LENGTH|\
+        DEV_TIMEOUT_SECONDS|FIELD_TIMEOUT_SECONDS|WIFI_INTERFACE|CAMERAQ_SERVICE|\
+        NGINX_SERVICE|AVAHI_SERVICE|DHCP_SERVICE|DNS_TEST_HOST_1|DNS_TEST_HOST_2|\
+        HTTPS_TEST_URL_1|HTTPS_TEST_URL_2)
+            printf -v "$key" '%s' "$value"
+            ;;
+        *)
+            CONFIG_ERRORS+=("unknown setting: $key")
+            ;;
+    esac
+}
+
+valid_ipv4() {
+    local address=$1
+    local octet
+    local -a octets
+
+    [[ "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    IFS=. read -r -a octets <<< "$address"
+    [[ ${#octets[@]} -eq 4 ]] || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^[0-9]+$ ]] || return 1
+        ((10#$octet <= 255)) || return 1
+    done
+}
+
+validate_config_values() {
+    local name
+    local service
+
+    for name in "$DEV_CONNECTION" "$FIELD_CONNECTION" "$FIELD_SSID" "$WIFI_INTERFACE"; do
+        if [[ -z "$name" || "$name" == *$'\n'* || "$name" == *"="* ]]; then
+            CONFIG_ERRORS+=("connection, SSID, and interface values must be nonempty single-line values without '='")
+            break
+        fi
+    done
+    [[ "$DEV_CONNECTION" != "$FIELD_CONNECTION" ]] || \
+        CONFIG_ERRORS+=("DEV_CONNECTION and FIELD_CONNECTION must be different")
+    [[ "$WIFI_INTERFACE" =~ ^[A-Za-z0-9_.:-]+$ ]] || \
+        CONFIG_ERRORS+=("WIFI_INTERFACE contains unsupported characters")
+    valid_ipv4 "$FIELD_IP" || CONFIG_ERRORS+=("FIELD_IP is not a valid IPv4 address")
+    [[ "$FIELD_PREFIX_LENGTH" =~ ^[0-9]+$ ]] && \
+        ((FIELD_PREFIX_LENGTH >= 1 && FIELD_PREFIX_LENGTH <= 32)) || \
+        CONFIG_ERRORS+=("FIELD_PREFIX_LENGTH must be between 1 and 32")
+    for name in "$DEV_TIMEOUT_SECONDS" "$FIELD_TIMEOUT_SECONDS"; do
+        [[ "$name" =~ ^[0-9]+$ ]] && ((name >= 10 && name <= 600)) || \
+            CONFIG_ERRORS+=("transition timeouts must be integers between 10 and 600 seconds")
+    done
+    for service in "$CAMERAQ_SERVICE" "$NGINX_SERVICE" "$AVAHI_SERVICE" "$DHCP_SERVICE"; do
+        [[ "$service" =~ ^[A-Za-z0-9_.@:-]+\.service$ ]] || \
+            CONFIG_ERRORS+=("invalid systemd service name: $service")
+    done
+    for name in "$DNS_TEST_HOST_1" "$DNS_TEST_HOST_2"; do
+        [[ "$name" =~ ^[A-Za-z0-9.-]+$ ]] || CONFIG_ERRORS+=("invalid DNS test hostname: $name")
+    done
+    for name in "$HTTPS_TEST_URL_1" "$HTTPS_TEST_URL_2"; do
+        [[ "$name" == https://* && "$name" != *$'\n'* ]] || \
+            CONFIG_ERRORS+=("Internet test URLs must use HTTPS")
+    done
+}
+
+load_config() {
+    local path=${1:-$CONFIG_FILE}
+    local raw_line
+    local line
+    local key
+    local value
+
+    CONFIG_ERRORS=()
+    if [[ ! -r "$path" ]]; then
+        CONFIG_ERRORS+=("configuration is not readable: $path")
+        return 1
+    fi
+
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line=$(trim "$raw_line")
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ "$line" != *=* ]]; then
+            CONFIG_ERRORS+=("invalid configuration line: $line")
+            continue
+        fi
+        key=$(trim "${line%%=*}")
+        value=$(trim "${line#*=}")
+        set_config_value "$key" "$value"
+    done < "$path"
+
+    validate_config_values
+    ((${#CONFIG_ERRORS[@]} == 0))
+}
+
+print_config_errors() {
+    local error
+    for error in "${CONFIG_ERRORS[@]}"; do
+        printf 'Configuration error: %s\n' "$error" >&2
+    done
+}
+
+require_config() {
+    if ! load_config; then
+        print_config_errors
+        exit "$EXIT_CONFIG"
+    fi
+}
+
+require_root() {
+    if ((EUID != 0)); then
+        printf 'This transition must run as root. Use sudo.\n' >&2
+        exit "$EXIT_CONFIG"
+    fi
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || {
+        printf 'Required command is not installed: %s\n' "$1" >&2
+        exit "$EXIT_CONFIG"
+    }
+}
+
+timestamp() {
+    date --iso-8601=seconds
+}
+
+log_event() {
+    local level=$1
+    shift
+    local message=$*
+    local entry
+    entry="$(timestamp) level=$level requested=$REQUESTED_MODE $message"
+    printf '%s\n' "$entry" >> "$LOG_FILE" 2>/dev/null || true
+    logger -t cameraq-network-mode -- "level=$level requested=$REQUESTED_MODE $message" 2>/dev/null || true
+    printf '%s: %s\n' "$level" "$message"
+}
+
+write_runtime_file() {
+    local destination=$1
+    shift
+    local temporary="$destination.tmp.$$"
+    printf '%s\n' "$@" > "$temporary"
+    chmod 0644 "$temporary"
+    mv -f "$temporary" "$destination"
+}
+
+write_result() {
+    local outcome=$1
+    local final_mode=$2
+    local reason=$3
+    mkdir -p -m 0755 "$RUNTIME_DIR"
+    write_runtime_file "$RESULT_FILE" \
+        "OUTCOME=$outcome" \
+        "REQUESTED_MODE=$REQUESTED_MODE" \
+        "FINAL_MODE=$final_mode" \
+        "REASON=$reason" \
+        "FINISHED_AT=$(timestamp)"
+}
+
+read_state_value() {
+    local path=$1
+    local wanted=$2
+    local line
+    local key
+    local value
+
+    [[ -r "$path" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* ]] || continue
+        key=${line%%=*}
+        value=${line#*=}
+        if [[ "$key" == "$wanted" ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done < "$path"
+    return 1
+}
+
+profile_exists() {
+    nmcli -g connection.id connection show "$1" >/dev/null 2>&1
+}
+
+interface_exists() {
+    nmcli -g GENERAL.DEVICE device show "$WIFI_INTERFACE" >/dev/null 2>&1
+}
+
+active_connection() {
+    nmcli -g GENERAL.CONNECTION device show "$WIFI_INTERFACE" 2>/dev/null || true
+}
+
+current_ssid() {
+    local connection
+    connection=$(active_connection)
+    if [[ -n "$connection" && "$connection" != "--" ]]; then
+        nmcli -g 802-11-wireless.ssid connection show "$connection" 2>/dev/null || true
+    fi
+}
+
+current_ipv4() {
+    local addresses
+    addresses=$(nmcli -g IP4.ADDRESS device show "$WIFI_INTERFACE" 2>/dev/null || true)
+    printf '%s\n' "${addresses%%$'\n'*}"
+}
+
+current_gateway() {
+    nmcli -g IP4.GATEWAY device show "$WIFI_INTERFACE" 2>/dev/null || true
+}
+
+default_route() {
+    ip -4 route show default dev "$WIFI_INTERFACE" 2>/dev/null || true
+}
+
+nm_connectivity() {
+    nmcli -g CONNECTIVITY general 2>/dev/null || printf 'unknown\n'
+}
+
+service_state() {
+    systemctl is-active "$1" 2>/dev/null || true
+}
+
+dns_works() {
+    getent ahostsv4 "$1" >/dev/null 2>&1
+}
+
+https_works() {
+    curl -fsSL -o /dev/null --connect-timeout 4 --max-time 10 "$1" >/dev/null 2>&1
+}
+
+has_expected_field_ip() {
+    local expected="$FIELD_IP/$FIELD_PREFIX_LENGTH"
+    local line
+    while IFS= read -r line; do
+        [[ "$line" == "$expected" ]] && return 0
+    done < <(nmcli -g IP4.ADDRESS device show "$WIFI_INTERFACE" 2>/dev/null || true)
+    return 1
+}
+
+detect_live_mode() {
+    local connection
+
+    connection=$(active_connection)
+    if [[ "$connection" == "$FIELD_CONNECTION" ]] && has_expected_field_ip; then
+        printf 'Field\n'
+    elif [[ "$connection" == "$DEV_CONNECTION" && -n "$(current_ipv4)" ]]; then
+        printf 'Development\n'
+    else
+        printf 'Unknown / Misconfigured\n'
+    fi
+}
+
+detect_mode() {
+    if [[ -e "$TRANSITION_STATE_FILE" ]] || \
+       systemctl is-active --quiet "${TRANSITION_UNIT_PREFIX}dev.service" 2>/dev/null || \
+       systemctl is-active --quiet "${TRANSITION_UNIT_PREFIX}field.service" 2>/dev/null; then
+        printf 'Transitioning\n'
+    else
+        detect_live_mode
+    fi
+}
+
+print_status() {
+    local config_ok=yes
+    local mode
+    local connection
+    local ssid
+    local ip_address
+    local route
+    local gateway
+    local connectivity
+    local internet="No"
+
+    if ! load_config; then
+        config_ok=no
+    fi
+    mode=$(detect_mode)
+    connection=$(active_connection)
+    ssid=$(current_ssid)
+    ip_address=$(current_ipv4)
+    route=$(default_route)
+    gateway=$(current_gateway)
+    connectivity=$(nm_connectivity)
+
+    if [[ -n "$route" ]] && dns_works "$DNS_TEST_HOST_1" && https_works "$HTTPS_TEST_URL_1"; then
+        internet="Yes"
+    elif [[ -n "$route" ]]; then
+        internet="No (route exists, external validation failed)"
+    else
+        internet="No (no default route on $WIFI_INTERFACE)"
+    fi
+
+    printf 'Detected mode: %s\n' "$mode"
+    printf 'Active connection: %s\n' "${connection:---}"
+    printf '%s state: %s\n' "$WIFI_INTERFACE" "$(nmcli -g GENERAL.STATE device show "$WIFI_INTERFACE" 2>/dev/null || printf 'unavailable')"
+    printf 'SSID: %s\n' "${ssid:---}"
+    printf 'IPv4 address: %s\n' "${ip_address:---}"
+    printf 'Default route: %s\n' "${route:---}"
+    printf 'Default gateway: %s\n' "${gateway:---}"
+    printf 'NetworkManager connectivity: %s\n' "$connectivity"
+    printf 'Internet connectivity: %s\n' "$internet"
+    printf 'cameraQ service: %s\n' "$(service_state "$CAMERAQ_SERVICE")"
+    printf 'Nginx: %s\n' "$(service_state "$NGINX_SERVICE")"
+    printf 'Avahi: %s\n' "$(service_state "$AVAHI_SERVICE")"
+    if [[ "$mode" == "Development" ]]; then
+        printf 'Hotspot DHCP: %s (inactive is expected)\n' "$(service_state "$DHCP_SERVICE")"
+        printf 'Expected URL: http://cameraq.local\n'
+        [[ -n "$ip_address" ]] && printf 'Current-IP URL: http://%s\n' "${ip_address%/*}"
+    elif [[ "$mode" == "Field" ]]; then
+        printf 'Hotspot DHCP: %s\n' "$(service_state "$DHCP_SERVICE")"
+        printf 'Expected URLs: http://cameraq.local and http://%s\n' "$FIELD_IP"
+    else
+        printf 'Hotspot DHCP: %s\n' "$(service_state "$DHCP_SERVICE")"
+        printf 'Expected URL: unavailable until configuration is corrected\n'
+    fi
+    if [[ "$config_ok" == no ]]; then
+        print_config_errors
+    fi
+}
+
+verify_report() {
+    local level=$1
+    local check=$2
+    local detail=$3
+    local remediation=${4:-}
+
+    case "$level" in
+        PASS) ((VERIFY_PASS += 1)) ;;
+        WARN) ((VERIFY_WARN += 1)) ;;
+        FAIL) ((VERIFY_FAIL += 1)) ;;
+    esac
+    printf '%-4s  %-25s %s\n' "$level" "$check" "$detail"
+    [[ -z "$remediation" ]] || printf '      Remediation: %s\n' "$remediation"
+}
+
+verify_unit_loaded() {
+    local unit=$1
+    local label=${2:-$unit}
+    local state
+    state=$(systemctl show "$unit" --property=LoadState --value 2>/dev/null || true)
+    if [[ "$state" == "loaded" ]]; then
+        verify_report PASS "unit $label" "installed"
+    else
+        verify_report FAIL "unit $label" "not installed" "Run sudo deploy/install-network-mode.sh."
+    fi
+}
+
+verify_profile() {
+    local profile=$1
+    local label=$2
+    if profile_exists "$profile"; then
+        verify_report PASS "$label profile" "$profile exists"
+    else
+        verify_report FAIL "$label profile" "$profile is missing" \
+            "Create or restore the NetworkManager profile named $profile; do not duplicate it."
+    fi
+}
+
+verify_profile_details() {
+    local mode
+    local ssid
+    local method
+    local addresses
+
+    profile_exists "$FIELD_CONNECTION" || return 0
+    mode=$(nmcli -g 802-11-wireless.mode connection show "$FIELD_CONNECTION" 2>/dev/null || true)
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show "$FIELD_CONNECTION" 2>/dev/null || true)
+    method=$(nmcli -g ipv4.method connection show "$FIELD_CONNECTION" 2>/dev/null || true)
+    addresses=$(nmcli -g ipv4.addresses connection show "$FIELD_CONNECTION" 2>/dev/null || true)
+    if [[ "$mode" == ap && "$ssid" == "$FIELD_SSID" && "$method" == manual && \
+          "$addresses" == *"$FIELD_IP/$FIELD_PREFIX_LENGTH"* ]]; then
+        verify_report PASS "Field profile settings" "AP, SSID, and static address match configuration"
+    else
+        verify_report FAIL "Field profile settings" \
+            "expected AP/$FIELD_SSID/$FIELD_IP/$FIELD_PREFIX_LENGTH; found $mode/$ssid/$addresses" \
+            "Repair the existing $FIELD_CONNECTION profile; do not create a duplicate."
+    fi
+}
+
+verify_service_active() {
+    local service=$1
+    local label=$2
+    local state
+    state=$(service_state "$service")
+    if [[ "$state" == active ]]; then
+        verify_report PASS "$label service" "active"
+    else
+        verify_report FAIL "$label service" "state is ${state:-unknown}" "Start and diagnose $service."
+    fi
+}
+
+verify_no_transition_conflict() {
+    local conflict=no
+    local lock_fd
+
+    if systemctl is-active --quiet "${TRANSITION_UNIT_PREFIX}dev.service" 2>/dev/null || \
+       systemctl is-active --quiet "${TRANSITION_UNIT_PREFIX}field.service" 2>/dev/null; then
+        verify_report FAIL "transition activity" "a network transition unit is active" \
+            "Wait for it to complete, then inspect cameraq-mode status."
+        conflict=yes
+    fi
+    if [[ -e "$TRANSITION_STATE_FILE" ]]; then
+        verify_report FAIL "transition state" "$TRANSITION_STATE_FILE exists" \
+            "Confirm no transition is active, inspect the file, then remove stale state as root."
+        conflict=yes
+    fi
+    if [[ -e "$LOCK_FILE" ]]; then
+        if [[ ! -f "$LOCK_FILE" || ! -r "$LOCK_FILE" ]]; then
+            verify_report FAIL "transition lock" "$LOCK_FILE is not a readable regular file" \
+                "Correct or remove the stale lock file as root after confirming no transition is active."
+            conflict=yes
+        else
+            exec {lock_fd}<"$LOCK_FILE"
+            if flock -n "$lock_fd"; then
+                flock -u "$lock_fd"
+            else
+                verify_report FAIL "transition lock" "the transition lock is held" \
+                    "Wait for the active transition to finish."
+                conflict=yes
+            fi
+            exec {lock_fd}<&-
+        fi
+    fi
+    if [[ "$conflict" == no ]]; then
+        verify_report PASS "transition state" "no transition or held lock detected"
+    fi
+}
+
+verify_no_rollback_conflict() {
+    local conflict=no
+    local unit
+    for unit in \
+        "$ROLLBACK_TRIGGER.timer" \
+        "$ROLLBACK_TRIGGER.service" \
+        "$ROLLBACK_SERVICE" \
+        cameraq-ap-rollback.timer \
+        cameraq-ap-rollback.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+            verify_report FAIL "rollback activity" "$unit is unexpectedly active" \
+                "Inspect systemctl status $unit and the network-mode log before cancelling it."
+            conflict=yes
+        fi
+    done
+    if [[ -e "$ROLLBACK_STATE_FILE" ]]; then
+        verify_report FAIL "rollback state" "$ROLLBACK_STATE_FILE exists without an expected transition" \
+            "Inspect the state and rollback units before removing stale state as root."
+        conflict=yes
+    fi
+    [[ "$conflict" == yes ]] || verify_report PASS "rollback state" "no rollback timer, service, or state is armed"
+}
+
+verify_installation() {
+    local target=${1:-all}
+    local config_loaded=yes
+    local nginx_output
+    local current_mode
+    local current_connection
+    local current_ssid_value
+    local current_ip
+    local current_internet="No"
+    local mode
+
+    VERIFY_PASS=0
+    VERIFY_WARN=0
+    VERIFY_FAIL=0
+    printf 'cameraQ network-mode verification (read-only; target: %s)\n\n' "$target"
+
+    if load_config; then
+        verify_report PASS "configuration" "$CONFIG_FILE is valid"
+        if [[ -O "$CONFIG_FILE" && ! -w "$CONFIG_FILE" ]]; then
+            verify_report PASS "configuration safety" "owned by current user and not writable"
+        else
+            mode=$(stat -c '%U:%G %a' "$CONFIG_FILE" 2>/dev/null || printf 'unknown')
+            if [[ "$mode" == "root:root 644" || "$mode" == "root:root 640" ]]; then
+                verify_report PASS "configuration safety" "ownership and mode are $mode"
+            else
+                verify_report WARN "configuration safety" "ownership and mode are $mode" \
+                    "Use root ownership and mode 0644 or 0640."
+            fi
+        fi
+    else
+        config_loaded=no
+        verify_report FAIL "configuration" "$CONFIG_FILE is missing or invalid" \
+            "Install it from deploy/network-mode.conf and correct the reported settings."
+        print_config_errors
+    fi
+
+    if [[ -x /usr/local/sbin/cameraq-mode ]]; then
+        verify_report PASS "cameraq-mode script" "installed and executable"
+    else
+        verify_report FAIL "cameraq-mode script" "/usr/local/sbin/cameraq-mode is not executable" \
+            "Run sudo deploy/install-network-mode.sh."
+    fi
+    # systemctl rejects a bare template name for `show`; an inactive instance
+    # resolves through the installed template without starting it.
+    verify_unit_loaded "${TRANSITION_UNIT_PREFIX}dev.service" \
+        "cameraq-network-transition@.service"
+    verify_unit_loaded "$ROLLBACK_SERVICE"
+    verify_unit_loaded "cameraq-network-boot.service"
+
+    if command -v nmcli >/dev/null 2>&1 && interface_exists; then
+        verify_report PASS "wireless interface" "$WIFI_INTERFACE exists"
+    else
+        verify_report FAIL "wireless interface" "$WIFI_INTERFACE is unavailable" \
+            "Check NetworkManager and WIFI_INTERFACE in $CONFIG_FILE."
+    fi
+    # Both profiles are transition prerequisites. The non-target profile is also
+    # the rollback path, so a targeted dry run must validate it as well.
+    verify_profile "$DEV_CONNECTION" "Development"
+    verify_profile "$FIELD_CONNECTION" "Field"
+    verify_profile_details
+
+    verify_no_transition_conflict
+    verify_no_rollback_conflict
+
+    verify_service_active "$CAMERAQ_SERVICE" "cameraQ"
+    verify_service_active "$NGINX_SERVICE" "Nginx"
+    verify_service_active "$AVAHI_SERVICE" "Avahi"
+
+    if nginx_output=$(nginx -t 2>&1); then
+        verify_report PASS "Nginx configuration" "syntax is valid"
+    elif [[ "$nginx_output" == *"Permission denied"* ]]; then
+        verify_report WARN "Nginx configuration" "could not fully test without elevated access" \
+            "Run sudo cameraq-mode verify for the full syntax check."
+    else
+        verify_report FAIL "Nginx configuration" "syntax test failed" "Run sudo nginx -t and correct the error."
+    fi
+
+    if [[ -r /etc/cameraq/dnsmasq-hotspot.conf ]] && \
+       dnsmasq --test --conf-file=/etc/cameraq/dnsmasq-hotspot.conf >/dev/null 2>&1; then
+        verify_report PASS "DHCP configuration" "dnsmasq syntax is valid"
+    else
+        verify_report FAIL "DHCP configuration" "hotspot dnsmasq configuration is missing or invalid" \
+            "Restore /etc/cameraq/dnsmasq-hotspot.conf and run dnsmasq --test."
+    fi
+
+    if [[ -n "$(ss -H -ltn 'sport = :80' 2>/dev/null || true)" ]]; then
+        verify_report PASS "Nginx listener" "TCP port 80 is listening"
+    else
+        verify_report FAIL "Nginx listener" "TCP port 80 is not listening" \
+            "Inspect $NGINX_SERVICE and its configuration."
+    fi
+    if [[ -n "$(ss -H -ltn 'sport = :8080' 2>/dev/null || true)" ]]; then
+        verify_report PASS "cameraQ listener" "TCP port 8080 is listening"
+    else
+        verify_report FAIL "cameraQ listener" "TCP port 8080 is not listening" \
+            "Inspect $CAMERAQ_SERVICE and its journal."
+    fi
+
+    current_mode=$(detect_mode)
+    current_connection=$(active_connection)
+    current_ssid_value=$(current_ssid)
+    current_ip=$(current_ipv4)
+    if [[ -n "$(default_route)" ]] && dns_works "$DNS_TEST_HOST_1" && \
+       https_works "$HTTPS_TEST_URL_1"; then
+        current_internet="Yes"
+    fi
+
+    if [[ "$target" == dev ]]; then
+        if [[ "$current_connection" == "$DEV_CONNECTION" ]]; then
+            if validate_dev_once; then
+                verify_report PASS "Development readiness" "active Development networking passes all checks"
+            else
+                verify_report FAIL "Development readiness" "$VALIDATION_REASON" \
+                    "Correct Development networking before switching away from Field Mode."
+            fi
+        else
+            verify_report WARN "Development readiness" \
+                "the saved profile can be checked, but credentials and Internet cannot be proven while inactive" \
+                "Keep Field rollback available for the real transition."
+        fi
+    elif [[ "$target" == field ]]; then
+        if [[ "$current_connection" == "$FIELD_CONNECTION" ]]; then
+            if validate_field_once; then
+                verify_report PASS "Field readiness" "active Field networking passes all checks"
+            else
+                verify_report FAIL "Field readiness" "$VALIDATION_REASON" \
+                    "Correct the reported hotspot component before relying on Field Mode."
+            fi
+        else
+            verify_report WARN "Field readiness" \
+                "profile and services pass preflight, but AP operation cannot be proven while inactive" \
+                "Run the user-assisted Field transition test after installation."
+        fi
+    fi
+
+    printf '\nCurrent network summary\n'
+    printf '  Mode: %s\n' "$current_mode"
+    printf '  Active connection: %s\n' "${current_connection:---}"
+    printf '  SSID: %s\n' "${current_ssid_value:---}"
+    printf '  IPv4: %s\n' "${current_ip:---}"
+    printf '  Internet: %s\n' "$current_internet"
+    if [[ "$current_mode" == Field ]]; then
+        printf '  URLs: http://cameraq.local, http://%s\n' "$FIELD_IP"
+    elif [[ "$current_mode" == Development ]]; then
+        printf '  URL: http://cameraq.local\n'
+        [[ -n "$current_ip" ]] && printf '  Current-IP URL: http://%s\n' "${current_ip%/*}"
+    else
+        printf '  URLs: unavailable until mode is consistent\n'
+    fi
+    printf '\nSummary: %d PASS, %d WARN, %d FAIL\n' "$VERIFY_PASS" "$VERIFY_WARN" "$VERIFY_FAIL"
+
+    [[ "$config_loaded" == yes && "$VERIFY_FAIL" -eq 0 ]]
+}
+
+validate_dev_once() {
+    local connection
+    local address
+    local route
+    local connectivity
+
+    connection=$(active_connection)
+    [[ "$connection" == "$DEV_CONNECTION" ]] || {
+        VALIDATION_REASON="active connection is ${connection:---}, expected $DEV_CONNECTION"
+        return 1
+    }
+    address=$(current_ipv4)
+    [[ -n "$address" && "$address" != 169.254.* ]] || {
+        VALIDATION_REASON="$WIFI_INTERFACE has no usable DHCP IPv4 address"
+        return 1
+    }
+    route=$(default_route)
+    [[ -n "$route" ]] || {
+        VALIDATION_REASON="no default IPv4 route exists through $WIFI_INTERFACE"
+        return 1
+    }
+    connectivity=$(nm_connectivity)
+    [[ "$connectivity" == full ]] || {
+        VALIDATION_REASON="NetworkManager connectivity is $connectivity, expected full"
+        return 1
+    }
+    dns_works "$DNS_TEST_HOST_1" || {
+        VALIDATION_REASON="DNS resolution failed for $DNS_TEST_HOST_1"
+        return 1
+    }
+    dns_works "$DNS_TEST_HOST_2" || {
+        VALIDATION_REASON="DNS resolution failed for $DNS_TEST_HOST_2"
+        return 1
+    }
+    https_works "$HTTPS_TEST_URL_1" || {
+        VALIDATION_REASON="HTTPS connectivity failed for $HTTPS_TEST_URL_1"
+        return 1
+    }
+    https_works "$HTTPS_TEST_URL_2" || {
+        VALIDATION_REASON="HTTPS connectivity failed for $HTTPS_TEST_URL_2"
+        return 1
+    }
+    VALIDATION_REASON="Development networking is usable"
+}
+
+validate_field_once() {
+    local connection
+    local iw_info
+    local dhcp_socket
+
+    connection=$(active_connection)
+    [[ "$connection" == "$FIELD_CONNECTION" ]] || {
+        VALIDATION_REASON="active connection is ${connection:---}, expected $FIELD_CONNECTION"
+        return 1
+    }
+    iw_info=$(iw dev "$WIFI_INTERFACE" info 2>/dev/null || true)
+    [[ "$iw_info" == *"type AP"* ]] || {
+        VALIDATION_REASON="$WIFI_INTERFACE is not reporting access-point mode"
+        return 1
+    }
+    has_expected_field_ip || {
+        VALIDATION_REASON="$WIFI_INTERFACE does not have $FIELD_IP/$FIELD_PREFIX_LENGTH"
+        return 1
+    }
+    systemctl is-active --quiet "$DHCP_SERVICE" || {
+        VALIDATION_REASON="$DHCP_SERVICE is not active"
+        return 1
+    }
+    dhcp_socket=$(ss -H -lun "sport = :67" 2>/dev/null || true)
+    [[ -n "$dhcp_socket" ]] || {
+        VALIDATION_REASON="no DHCP listener was found on UDP port 67"
+        return 1
+    }
+    systemctl is-active --quiet "$NGINX_SERVICE" || {
+        VALIDATION_REASON="$NGINX_SERVICE is not active"
+        return 1
+    }
+    systemctl is-active --quiet "$AVAHI_SERVICE" || {
+        VALIDATION_REASON="$AVAHI_SERVICE is not active"
+        return 1
+    }
+    systemctl is-active --quiet "$CAMERAQ_SERVICE" || {
+        VALIDATION_REASON="$CAMERAQ_SERVICE is not active"
+        return 1
+    }
+    curl -fsS -o /dev/null --connect-timeout 3 --max-time 8 http://127.0.0.1/ || {
+        VALIDATION_REASON="Nginx port 80 did not respond locally"
+        return 1
+    }
+    curl -fsS -o /dev/null --connect-timeout 3 --max-time 8 "http://$FIELD_IP/" || {
+        VALIDATION_REASON="cameraQ did not respond at http://$FIELD_IP/"
+        return 1
+    }
+    VALIDATION_REASON="Field networking and local services are usable"
+}
+
+wait_for_validation() {
+    local target=$1
+    local deadline=$2
+    local now
+
+    while true; do
+        if [[ "$target" == dev ]]; then
+            validate_dev_once && return 0
+        else
+            validate_field_once && return 0
+        fi
+        now=$(date +%s)
+        ((now >= deadline)) && return 1
+        sleep 2
+    done
+}
+
+set_persistence() {
+    local mode=$1
+    mkdir -p -m 0755 "$PERSISTENT_DIR"
+    if [[ "$mode" == dev ]]; then
+        nmcli connection modify "$DEV_CONNECTION" connection.autoconnect yes
+        nmcli connection modify "$FIELD_CONNECTION" connection.autoconnect no
+    else
+        nmcli connection modify "$FIELD_CONNECTION" connection.autoconnect yes
+        nmcli connection modify "$DEV_CONNECTION" connection.autoconnect no
+    fi
+    write_runtime_file "$DESIRED_MODE_FILE" "$mode"
+    log_event INFO "persisted desired_mode=$mode"
+}
+
+cancel_legacy_rollback() {
+    local unit
+    for unit in cameraq-ap-rollback.timer cameraq-ap-rollback.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then
+            log_event WARN "cancelling conflicting legacy unit=$unit"
+            systemctl stop "$unit" || true
+        fi
+    done
+}
+
+arm_rollback() {
+    local target_mode=$1
+    local timeout_seconds=$2
+    local token
+    token="$(date +%s)-$$"
+
+    write_runtime_file "$ROLLBACK_STATE_FILE" \
+        "ARMED=yes" \
+        "TOKEN=$token" \
+        "REQUESTED_MODE=$REQUESTED_MODE" \
+        "TARGET_MODE=$target_mode" \
+        "ARMED_AT=$(timestamp)"
+
+    systemctl stop "$ROLLBACK_TRIGGER.timer" "$ROLLBACK_TRIGGER.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$ROLLBACK_TRIGGER.service" "$ROLLBACK_SERVICE" >/dev/null 2>&1 || true
+    if ! systemd-run --quiet --collect \
+        --unit="$ROLLBACK_TRIGGER" \
+        --on-active="${timeout_seconds}s" \
+        --timer-property=AccuracySec=1s \
+        /usr/bin/systemctl start "$ROLLBACK_SERVICE"; then
+        rm -f "$ROLLBACK_STATE_FILE"
+        log_event ERROR "failed to arm rollback target=$target_mode timeout=${timeout_seconds}s"
+        return 1
+    fi
+    log_event INFO "rollback armed target=$target_mode timeout=${timeout_seconds}s token=$token"
+}
+
+disarm_rollback() {
+    rm -f "$ROLLBACK_STATE_FILE"
+    systemctl stop "$ROLLBACK_TRIGGER.timer" "$ROLLBACK_TRIGGER.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$ROLLBACK_TRIGGER.service" "$ROLLBACK_SERVICE" >/dev/null 2>&1 || true
+    log_event INFO "rollback disarmed"
+}
+
+activate_dev() {
+    local wait_seconds=$((DEV_TIMEOUT_SECONDS / 2))
+    ((wait_seconds < 10)) && wait_seconds=10
+    ((wait_seconds > 30)) && wait_seconds=30
+
+    log_event INFO "action=deactivate connection=$FIELD_CONNECTION"
+    nmcli connection down "$FIELD_CONNECTION" >/dev/null 2>&1 || true
+    systemctl stop "$DHCP_SERVICE" >/dev/null 2>&1 || true
+    log_event INFO "action=activate connection=$DEV_CONNECTION interface=$WIFI_INTERFACE wait=${wait_seconds}s"
+    nmcli --wait "$wait_seconds" connection up "$DEV_CONNECTION" ifname "$WIFI_INTERFACE" >/dev/null 2>&1 || true
+}
+
+activate_field() {
+    local wait_seconds=$((FIELD_TIMEOUT_SECONDS / 2))
+    ((wait_seconds < 10)) && wait_seconds=10
+    ((wait_seconds > 30)) && wait_seconds=30
+
+    log_event INFO "action=deactivate connection=$DEV_CONNECTION"
+    nmcli connection down "$DEV_CONNECTION" >/dev/null 2>&1 || true
+    log_event INFO "action=activate connection=$FIELD_CONNECTION interface=$WIFI_INTERFACE wait=${wait_seconds}s"
+    nmcli --wait "$wait_seconds" connection up "$FIELD_CONNECTION" ifname "$WIFI_INTERFACE" >/dev/null 2>&1 || true
+    if [[ "$(active_connection)" == "$FIELD_CONNECTION" ]]; then
+        systemctl start "$DHCP_SERVICE" >/dev/null 2>&1 || true
+    fi
+}
+
+rollback_to() {
+    local target_mode=$1
+    local timeout_seconds
+    local deadline
+
+    log_event WARN "rollback starting target=$target_mode"
+    if [[ "$target_mode" == field ]]; then
+        timeout_seconds=$FIELD_TIMEOUT_SECONDS
+        deadline=$(( $(date +%s) + timeout_seconds ))
+        activate_field
+        if wait_for_validation field "$deadline"; then
+            set_persistence field
+            log_event INFO "rollback validation=pass final_mode=Field"
+            return 0
+        fi
+    else
+        timeout_seconds=$DEV_TIMEOUT_SECONDS
+        deadline=$(( $(date +%s) + timeout_seconds ))
+        activate_dev
+        if wait_for_validation dev "$deadline"; then
+            set_persistence dev
+            log_event INFO "rollback validation=pass final_mode=Development"
+            return 0
+        fi
+    fi
+    log_event ERROR "rollback validation=fail target=$target_mode reason=$VALIDATION_REASON"
+    return 1
+}
+
+acquire_transition_lock() {
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        printf 'Another cameraQ network transition is already in progress.\n' >&2
+        exit "$EXIT_CONFLICT"
+    fi
+}
+
+transition_error_trap() {
+    local exit_status=$?
+    local line=${BASH_LINENO[0]:-unknown}
+    log_event ERROR "unexpected transition error exit=$exit_status line=$line; armed rollback remains active"
+    exit "$exit_status"
+}
+
+run_transition() {
+    local target=$1
+    local previous_mode
+    local rollback_target
+    local timeout_seconds
+    local deadline
+    local live_connection
+
+    [[ "$target" == dev || "$target" == field ]] || exit "$EXIT_USAGE"
+    REQUESTED_MODE=$target
+    require_root
+    require_config
+    for target_command in nmcli systemctl systemd-run flock curl getent ip iw ss; do
+        require_command "$target_command"
+    done
+    acquire_transition_lock
+    trap transition_error_trap ERR
+    previous_mode=$(detect_live_mode)
+    mkdir -p -m 0755 "$RUNTIME_DIR"
+    write_runtime_file "$TRANSITION_STATE_FILE" \
+        "REQUESTED_MODE=$REQUESTED_MODE" \
+        "STARTED_AT=$(timestamp)"
+    log_event INFO "transition starting previous_connection=$(active_connection)"
+
+    if ! profile_exists "$DEV_CONNECTION" || ! profile_exists "$FIELD_CONNECTION" || ! interface_exists; then
+        log_event ERROR "preflight failed: required profile or interface is missing"
+        write_result failed "$previous_mode" "required profile or interface is missing"
+        rm -f "$TRANSITION_STATE_FILE"
+        trap - ERR
+        exit "$EXIT_CONFIG"
+    fi
+
+    cancel_legacy_rollback
+    live_connection=$(active_connection)
+    if [[ ("$target" == dev && "$live_connection" == "$DEV_CONNECTION") || \
+          ("$target" == field && "$live_connection" == "$FIELD_CONNECTION") ]]; then
+        if [[ "$target" == dev ]] && validate_dev_once; then
+            set_persistence dev
+            write_result success Development "$VALIDATION_REASON"
+            rm -f "$TRANSITION_STATE_FILE"
+            log_event INFO "transition validation=pass final_mode=Development already_active=yes"
+            trap - ERR
+            return 0
+        elif [[ "$target" == field ]] && validate_field_once; then
+            set_persistence field
+            write_result success Field "$VALIDATION_REASON"
+            rm -f "$TRANSITION_STATE_FILE"
+            log_event INFO "transition validation=pass final_mode=Field already_active=yes"
+            trap - ERR
+            return 0
+        fi
+        log_event ERROR "already-active mode failed validation; no connection changes made reason=$VALIDATION_REASON"
+        write_result failed "$previous_mode" "$VALIDATION_REASON"
+        rm -f "$TRANSITION_STATE_FILE"
+        trap - ERR
+        exit 1
+    fi
+
+    if [[ "$target" == dev ]]; then
+        rollback_target=field
+        timeout_seconds=$DEV_TIMEOUT_SECONDS
+    else
+        rollback_target=dev
+        timeout_seconds=$FIELD_TIMEOUT_SECONDS
+        [[ "$previous_mode" == "Development" ]] || rollback_target=field
+    fi
+    deadline=$(( $(date +%s) + timeout_seconds ))
+    if ! arm_rollback "$rollback_target" "$timeout_seconds"; then
+        write_result failed "$previous_mode" "could not arm automatic rollback"
+        rm -f "$TRANSITION_STATE_FILE"
+        trap - ERR
+        exit "$EXIT_CONFIG"
+    fi
+
+    if [[ "$target" == dev ]]; then
+        activate_dev
+    else
+        activate_field
+    fi
+
+    if wait_for_validation "$target" "$deadline"; then
+        set_persistence "$target"
+        disarm_rollback
+        if [[ "$target" == dev ]]; then
+            write_result success Development "$VALIDATION_REASON"
+            log_event INFO "transition validation=pass final_mode=Development"
+        else
+            write_result success Field "$VALIDATION_REASON"
+            log_event INFO "transition validation=pass final_mode=Field"
+        fi
+        rm -f "$TRANSITION_STATE_FILE"
+        trap - ERR
+        return 0
+    fi
+
+    log_event ERROR "transition validation=fail reason=$VALIDATION_REASON"
+    if rollback_to "$rollback_target"; then
+        disarm_rollback
+        if [[ "$rollback_target" == field ]]; then
+            write_result rolled_back Field "requested $target failed; automatic rollback succeeded"
+        else
+            write_result rolled_back Development "requested $target failed; previous Development mode restored"
+        fi
+        rm -f "$TRANSITION_STATE_FILE"
+        trap - ERR
+        exit "$EXIT_ROLLED_BACK"
+    fi
+
+    write_result rollback_failed "Unknown / Misconfigured" \
+        "requested $target failed and rollback failed: $VALIDATION_REASON"
+    rm -f "$TRANSITION_STATE_FILE"
+    log_event ERROR "final_mode=Unknown rollback_status=failed"
+    trap - ERR
+    exit "$EXIT_ROLLBACK_FAILED"
+}
+
+run_rollback_service() {
+    local armed
+    local target_mode
+
+    REQUESTED_MODE=rollback
+    require_root
+    require_config
+    acquire_transition_lock
+    armed=$(read_state_value "$ROLLBACK_STATE_FILE" ARMED || true)
+    target_mode=$(read_state_value "$ROLLBACK_STATE_FILE" TARGET_MODE || true)
+    if [[ "$armed" != yes || ("$target_mode" != dev && "$target_mode" != field) ]]; then
+        log_event INFO "rollback service found no valid armed state; no action taken"
+        return 0
+    fi
+    if rollback_to "$target_mode"; then
+        rm -f "$ROLLBACK_STATE_FILE" "$TRANSITION_STATE_FILE"
+        if [[ "$target_mode" == field ]]; then
+            write_result rolled_back Field "rollback timer restored Field mode"
+        else
+            write_result rolled_back Development "rollback timer restored Development mode"
+        fi
+        log_event INFO "rollback_status=success target=$target_mode"
+        return 0
+    fi
+    write_result rollback_failed "Unknown / Misconfigured" "automatic rollback service failed"
+    log_event ERROR "rollback_status=failed target=$target_mode"
+    exit "$EXIT_ROLLBACK_FAILED"
+}
+
+run_boot_restore() {
+    local desired_mode
+    local deadline
+
+    REQUESTED_MODE=boot
+    require_root
+    require_config
+    [[ -r "$DESIRED_MODE_FILE" ]] || return 0
+    desired_mode=$(trim "$(<"$DESIRED_MODE_FILE")")
+    [[ "$desired_mode" == dev || "$desired_mode" == field ]] || {
+        log_event ERROR "invalid persistent desired mode: $desired_mode"
+        exit "$EXIT_CONFIG"
+    }
+    acquire_transition_lock
+    log_event INFO "boot restore starting desired_mode=$desired_mode"
+    if [[ "$desired_mode" == field ]]; then
+        deadline=$(( $(date +%s) + FIELD_TIMEOUT_SECONDS ))
+        activate_field
+        if wait_for_validation field "$deadline"; then
+            set_persistence field
+            log_event INFO "boot restore validation=pass final_mode=Field"
+            return 0
+        fi
+        log_event ERROR "boot restore validation=fail desired_mode=field reason=$VALIDATION_REASON"
+        exit "$EXIT_ROLLBACK_FAILED"
+    fi
+
+    deadline=$(( $(date +%s) + DEV_TIMEOUT_SECONDS ))
+    activate_dev
+    if wait_for_validation dev "$deadline"; then
+        set_persistence dev
+        log_event INFO "boot restore validation=pass final_mode=Development"
+        return 0
+    fi
+    log_event WARN "boot Development restore failed; falling back to Field reason=$VALIDATION_REASON"
+    if rollback_to field; then
+        log_event INFO "boot fallback validation=pass final_mode=Field desired_mode_remains=dev"
+        printf 'dev\n' > "$DESIRED_MODE_FILE"
+        return 0
+    fi
+    log_event ERROR "boot fallback validation=fail reason=$VALIDATION_REASON"
+    exit "$EXIT_ROLLBACK_FAILED"
+}
+
+result_value() {
+    read_state_value "$RESULT_FILE" "$1" 2>/dev/null || true
+}
+
+reconnect_user() {
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER:-}" != root ]]; then
+        printf '%s\n' "$SUDO_USER"
+    else
+        printf '<user>\n'
+    fi
+}
+
+print_transition_success() {
+    local target=$1
+    local user_name
+    local psk
+    local ip_address
+    user_name=$(reconnect_user)
+
+    if [[ "$target" == dev ]]; then
+        printf '\nActive mode: Development\n'
+        printf 'Connected SSID: %s\n' "$(current_ssid)"
+        printf '%s IPv4: %s\n' "$WIFI_INTERFACE" "$(current_ipv4)"
+        printf 'Default gateway: %s\n' "$(current_gateway)"
+        printf 'DNS status: working\n'
+        printf 'Internet status: working (GitHub and Debian HTTPS validated)\n'
+        printf 'The prior SSH session may have disconnected. Reconnect with:\n'
+        printf '  ssh %s@cameraq.local\n' "$user_name"
+        ip_address=$(current_ipv4)
+        [[ -n "$ip_address" ]] && printf '  ssh %s@%s\n' "$user_name" "${ip_address%/*}"
+    else
+        printf '\nActive mode: Field\n'
+        printf 'SSID: %s\n' "$FIELD_SSID"
+        psk=$(nmcli --show-secrets -g 802-11-wireless-security.psk \
+            connection show "$FIELD_CONNECTION" 2>/dev/null || true)
+        if [[ -n "$psk" ]]; then
+            printf 'Password: %s\n' "$psk"
+        else
+            printf 'Password: managed by NetworkManager (unable to display)\n'
+        fi
+        unset psk
+        printf 'Browser URLs:\n  http://cameraq.local\n  http://%s\n' "$FIELD_IP"
+        printf 'The prior SSH session may have disconnected. Reconnect with:\n'
+        printf '  ssh %s@cameraq.local\n' "$user_name"
+    fi
+}
+
+request_transition() {
+    local target=$1
+    local unit="${TRANSITION_UNIT_PREFIX}${target}.service"
+    local outcome
+    local reason
+    local final_mode
+    local user_name
+    local start_status=0
+
+    require_root
+    require_config
+    user_name=$(reconnect_user)
+    if systemctl show "$unit" --property=LoadState --value 2>/dev/null | \
+        grep -Fqx loaded; then
+        :
+    else
+        printf 'Transition unit is not installed: %s\n' "$unit" >&2
+        printf 'Run: sudo deploy/install-network-mode.sh\n' >&2
+        exit "$EXIT_CONFIG"
+    fi
+
+    printf 'WARNING: switching %s may disconnect the current SSH session.\n' "$WIFI_INTERFACE"
+    printf 'The systemd transition and rollback continue independently after disconnect.\n'
+    if [[ "$target" == dev ]]; then
+        printf 'After switching your client to %s, reconnect with: ssh %s@cameraq.local\n' \
+            "$DEV_CONNECTION" "$user_name"
+    else
+        printf 'After joining %s, reconnect with: ssh %s@cameraq.local\n' "$FIELD_SSID" "$user_name"
+    fi
+
+    systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    systemctl start "$unit" || start_status=$?
+    outcome=$(result_value OUTCOME)
+    reason=$(result_value REASON)
+    final_mode=$(result_value FINAL_MODE)
+    case "$outcome" in
+        success)
+            print_transition_success "$target"
+            return 0
+            ;;
+        rolled_back)
+            printf '\nTransition failed and automatic rollback completed.\n' >&2
+            printf 'Final mode: %s\nReason: %s\n' "$final_mode" "$reason" >&2
+            printf 'Reconnect with: ssh %s@cameraq.local\n' "$user_name" >&2
+            exit "$EXIT_ROLLED_BACK"
+            ;;
+        failed)
+            printf '\nThe requested mode was already active but failed validation.\n' >&2
+            printf 'No network connection was changed.\nReason: %s\n' "$reason" >&2
+            exit 1
+            ;;
+        rollback_failed)
+            printf '\nCRITICAL: the transition and automatic rollback both failed.\n' >&2
+            printf 'Reason: %s\nUse the console recovery procedure in NETWORK_RECOVERY.md.\n' "$reason" >&2
+            exit "$EXIT_ROLLBACK_FAILED"
+            ;;
+        *)
+            printf 'Transition service did not produce a valid result (systemctl exit %d).\n' "$start_status" >&2
+            printf 'Inspect: sudo journalctl -u %s -u %s\n' "$unit" "$ROLLBACK_SERVICE" >&2
+            exit "${start_status:-1}"
+            ;;
+    esac
+}
+
+validate_config_command() {
+    local path=${1:-}
+    [[ -n "$path" ]] || exit "$EXIT_USAGE"
+    if load_config "$path"; then
+        printf 'Configuration is valid: %s\n' "$path"
+        return 0
+    fi
+    print_config_errors
+    return "$EXIT_CONFIG"
+}
+
+main() {
+    local invoked_as
+    local command_name
+    local option=${2:-}
+
+    invoked_as=$(basename "$0")
+    case "$invoked_as" in
+        cameraq-dev) set -- dev "$@" ;;
+        cameraq-field) set -- field "$@" ;;
+    esac
+    command_name=${1:-}
+    option=${2:-}
+
+    case "$command_name" in
+        status)
+            [[ -z "$option" ]] || { usage >&2; exit "$EXIT_USAGE"; }
+            print_status
+            ;;
+        verify)
+            [[ -z "$option" ]] || { usage >&2; exit "$EXIT_USAGE"; }
+            verify_installation all
+            ;;
+        dev|field)
+            if [[ "$option" == --dry-run ]]; then
+                [[ $# -eq 2 ]] || { usage >&2; exit "$EXIT_USAGE"; }
+                verify_installation "$command_name"
+            elif [[ -z "$option" ]]; then
+                request_transition "$command_name"
+            else
+                usage >&2
+                exit "$EXIT_USAGE"
+            fi
+            ;;
+        __transition)
+            [[ $# -eq 2 ]] || exit "$EXIT_USAGE"
+            run_transition "$2"
+            ;;
+        __rollback)
+            [[ $# -eq 1 ]] || exit "$EXIT_USAGE"
+            run_rollback_service
+            ;;
+        __boot)
+            [[ $# -eq 1 ]] || exit "$EXIT_USAGE"
+            run_boot_restore
+            ;;
+        __validate-config)
+            [[ $# -eq 2 ]] || exit "$EXIT_USAGE"
+            validate_config_command "$2"
+            ;;
+        -h|--help|help|'')
+            usage
+            ;;
+        *)
+            usage >&2
+            exit "$EXIT_USAGE"
+            ;;
+    esac
+}
+
+main "$@"

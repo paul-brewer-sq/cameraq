@@ -1,0 +1,13 @@
+[Unit]
+Description=cameraQ network transition to %i mode
+Documentation=file:///usr/local/share/doc/cameraq/NETWORK_MODES.md
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cameraq-mode __transition %i
+TimeoutStartSec=infinity
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cameraq-network-mode
