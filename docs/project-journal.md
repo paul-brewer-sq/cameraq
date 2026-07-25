@@ -66,3 +66,23 @@
 - The 10 fps video-duration estimate is planning information only. cameraQ v0.1 does not
   render video.
 - The browser displays the countdown but never owns or triggers the backend schedule.
+
+## 2026-07-25
+
+### 1080p timelapse preview sprint
+
+- Added automatic fixed 30 fps 1920 × 1080 H.264/yuv420p MP4 generation after
+  successful time-lapse frame capture.
+- Added schema-v4 frame-capture and preview-processing metadata, typed still/video
+  Library items, lazy native video playback, and constrained stream/download routes.
+- Added serialized encoding, capture-priority ffmpeg suspension, restart-safe
+  interruption handling, and mocked subprocess coverage.
+
+### Decisions
+
+- Original full-resolution JPEGs remain the production source and are never changed or
+  deleted by preview generation.
+- `images/preview_1080p.mp4` is a convenient review/download product. 4K or native
+  production encoding remains an external-system task.
+- Preview failure does not turn successful image capture into a failed capture mission.
+  Interrupted jobs are not automatically retried after restart.

@@ -30,8 +30,8 @@ The initial release should be:
 8. Configure capture interval, exposure, and mission duration; review the derived frame and video-duration estimates.
 9. Start the time-lapse immediately or schedule it using Raspberry Pi local time.
 10. Monitor scheduled local time/countdown, mission state, frame count, elapsed time, storage, and logs.
-11. Stop the capture or allow it to finish.
-12. Retrieve original still JPEGs from the Capture Library or locate all media in its mission folder.
+11. Stop the capture or allow it to finish and generate its 1080p preview.
+12. Retrieve original still JPEGs or timelapse preview MP4s from the Media Library, or locate all mission media on disk.
 
 ## Product principles
 
@@ -91,7 +91,7 @@ The architecture should leave room for, but not implement in v0.1:
 - Video recording
 - Video streaming
 - Astronomy capture
-- Timelapse video assembly
+- Production-quality 4K/native timelapse video assembly
 - PTZ control
 - Wildlife detection
 - UAV telemetry

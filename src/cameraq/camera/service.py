@@ -162,7 +162,13 @@ class CameraService:
                     "camera_configuration_failed", f"Camera configuration failed: {exc}", 500
                 ) from exc
 
-    def capture_file(self, path: Path, *, timelapse: bool = False) -> None:
+    def capture_file(
+        self,
+        path: Path,
+        *,
+        timelapse: bool = False,
+        exposure_time_seconds: float = 0.0,
+    ) -> None:
         with self._operation_lock:
             self._require_available()
             if self.timelapse_active and not timelapse:
@@ -172,13 +178,43 @@ class CameraService:
             with self._state_lock:
                 if not timelapse:
                     self._state = "capturing_still"
+            manual_still_exposure = not timelapse and exposure_time_seconds > 0
+            capture_error: Exception | None = None
+            exposure_restore_error: Exception | None = None
             try:
+                if manual_still_exposure:
+                    self._apply_exposure(exposure_time_seconds)
+                    self._logger.info(
+                        "Manual still exposure applied: %.3f seconds.",
+                        exposure_time_seconds,
+                    )
                 self._backend.capture_file(path)
             except Exception as exc:
+                capture_error = exc
+                self._logger.exception("Image capture failed: %s", exc)
+            finally:
+                if manual_still_exposure:
+                    exposure_restore_error = self._restore_auto_exposure(
+                        "Automatic exposure could not be restored after still capture: %s"
+                    )
+
+            if capture_error is not None:
                 with self._state_lock:
                     self._state = "error"
-                self._logger.exception("Image capture failed: %s", exc)
-                raise CameraQError("capture_failed", f"Image capture failed: {exc}", 500) from exc
+                raise CameraQError(
+                    "capture_failed",
+                    f"Image capture failed: {capture_error}",
+                    500,
+                ) from capture_error
+            if exposure_restore_error is not None:
+                with self._state_lock:
+                    self._state = "error"
+                raise CameraQError(
+                    "exposure_restore_failed",
+                    "The image was captured, but automatic exposure could not be restored: "
+                    f"{exposure_restore_error}",
+                    500,
+                ) from exposure_restore_error
             with self._state_lock:
                 self._state = (
                     "timelapse_running"
@@ -193,19 +229,17 @@ class CameraService:
             self._require_available()
             if self.timelapse_active:
                 raise StateConflictError("timelapse_already_running", "A time-lapse job is already active.")
-            self._backend.set_exposure(exposure_time_seconds)
+            self._apply_exposure(exposure_time_seconds)
             with self._state_lock:
                 self._timelapse_active = True
                 self._state = "timelapse_running"
 
     def end_timelapse(self, *, failed: bool = False) -> None:
         with self._operation_lock:
-            exposure_reset_failed = False
-            try:
-                self._backend.set_exposure(0.0)
-            except Exception as exc:
-                exposure_reset_failed = True
-                self._logger.exception("Automatic exposure could not be restored: %s", exc)
+            exposure_restore_error = self._restore_auto_exposure(
+                "Automatic exposure could not be restored: %s"
+            )
+            exposure_reset_failed = exposure_restore_error is not None
             with self._state_lock:
                 self._timelapse_active = False
                 self._state = (
@@ -215,6 +249,17 @@ class CameraService:
                     if self._preview_active
                     else "idle"
                 )
+
+    def _apply_exposure(self, exposure_time_seconds: float) -> None:
+        self._backend.set_exposure(exposure_time_seconds)
+
+    def _restore_auto_exposure(self, failure_message: str) -> Exception | None:
+        try:
+            self._apply_exposure(0.0)
+        except Exception as exc:
+            self._logger.exception(failure_message, exc)
+            return exc
+        return None
 
     def shutdown(self) -> None:
         with self._operation_lock:

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#071018">
+    <title>Settings · cameraQ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='settings.js') }}" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <a class="brand" href="{{ url_for('index') }}" aria-label="cameraQ control">camera<span>Q</span></a>
+        <nav class="primary-nav" aria-label="Primary navigation">
+          <a href="{{ url_for('index') }}">Control</a>
+          <a href="{{ url_for('library') }}">Library</a>
+          <a class="active" href="{{ url_for('settings') }}" aria-current="page">Settings</a>
+          <a href="{{ url_for('help_page') }}">Help</a>
+        </nav>
+        <div class="header-status" aria-label="Appliance status">
+          <span id="connection-badge" class="status-badge neutral"><span class="status-dot"></span>Connecting</span>
+          <span id="camera-badge" class="status-badge neutral"><span class="status-dot"></span>Checking</span>
+          <span id="mission-badge" class="status-badge neutral"><span class="status-dot"></span>Idle</span>
+        </div>
+      </header>
+
+      <main class="page-workspace">
+        <header class="page-heading">
+          <div>
+            <p class="page-kicker">Configuration</p>
+            <h1>Settings</h1>
+            <p>Configure supported camera features and inspect the appliance without exposing controls the backend cannot honor.</p>
+          </div>
+          <a class="button" href="{{ url_for('index') }}">Return to Control</a>
+        </header>
+
+        <p id="settings-lock-message" class="inline-error settings-lock-message" hidden>
+          Camera settings are locked while a timelapse is scheduled or running.
+        </p>
+
+        <div class="settings-layout">
+          <section class="appliance-card settings-section" aria-labelledby="image-settings-heading">
+            <h2 id="image-settings-heading">Image Configuration</h2>
+            <p>These settings apply to captured stills and timelapse frames. Applying them may restart an active preview.</p>
+            <form id="image-form" class="control-form">
+              <label>Width <input id="image-width" name="width" type="number" min="64" max="8192" required></label>
+              <label>Height <input id="image-height" name="height" type="number" min="64" max="8192" required></label>
+              <label>Format
+                <select id="image-format" name="format">
+                  <option value="jpeg">JPEG</option>
+                </select>
+              </label>
+              <label>JPEG quality <input id="jpeg-quality" name="jpeg_quality" type="number" min="1" max="100" required></label>
+              <button class="button form-action" type="submit">Apply Image Settings</button>
+            </form>
+          </section>
+
+          <section class="appliance-card settings-section" aria-labelledby="orientation-settings-heading">
+            <h2 id="orientation-settings-heading">Orientation</h2>
+            <p>Orientation is applied by the camera pipeline or image processor to both preview and saved media.</p>
+            <form id="orientation-form" class="control-form">
+              <label>Rotation
+                <select id="rotation" name="rotation">
+                  <option value="0">0°</option>
+                  <option value="90">90°</option>
+                  <option value="180">180°</option>
+                  <option value="270">270°</option>
+                </select>
+              </label>
+              <label class="toggle-row"><span>Horizontal mirror</span><input id="horizontal-mirror" name="horizontal_mirror" type="checkbox"></label>
+              <label class="toggle-row"><span>Vertical mirror</span><input id="vertical-mirror" name="vertical_mirror" type="checkbox"></label>
+              <button class="button form-action" type="submit">Apply Orientation</button>
+            </form>
+          </section>
+
+          <section class="appliance-card settings-section wide" aria-labelledby="camera-diagnostics-heading">
+            <h2 id="camera-diagnostics-heading">Camera Diagnostics</h2>
+            <p>Live read-only details reported by the camera service.</p>
+            <dl class="diagnostic-grid">
+              <div><dt>Detected</dt><dd id="camera-detected">Checking</dd></div>
+              <div><dt>Model</dt><dd id="camera-model">—</dd></div>
+              <div><dt>State</dt><dd id="camera-state">—</dd></div>
+              <div><dt>Mode</dt><dd id="camera-mode">—</dd></div>
+              <div><dt>Resolution</dt><dd id="camera-resolution">—</dd></div>
+              <div><dt>Preview</dt><dd id="camera-preview-state">—</dd></div>
+              <div><dt>Capture path</dt><dd id="capture-strategy">—</dd></div>
+              <div><dt>Backend</dt><dd id="camera-backend">—</dd></div>
+            </dl>
+            <p id="camera-error" class="inline-error settings-error" hidden></p>
+          </section>
+
+          <section class="appliance-card settings-section wide" aria-labelledby="system-diagnostics-heading">
+            <h2 id="system-diagnostics-heading">Appliance Diagnostics</h2>
+            <p>Read-only operating, storage, and Raspberry Pi power information.</p>
+            <dl class="diagnostic-grid">
+              <div><dt>Hostname</dt><dd id="system-hostname">—</dd></div>
+              <div><dt>Application</dt><dd id="system-version">—</dd></div>
+              <div><dt>Uptime</dt><dd id="system-uptime">—</dd></div>
+              <div><dt>Camera service</dt><dd id="system-camera">—</dd></div>
+              <div><dt>CPU temperature</dt><dd id="system-temperature">—</dd></div>
+              <div><dt>CPU load</dt><dd id="system-cpu">—</dd></div>
+              <div><dt>Memory</dt><dd id="system-memory">—</dd></div>
+              <div><dt>Disk used</dt><dd id="system-disk">—</dd></div>
+              <div class="diagnostic-wide"><dt>Storage path</dt><dd id="storage-path">—</dd></div>
+              <div><dt>Storage free</dt><dd id="storage-free">—</dd></div>
+              <div><dt>Storage total</dt><dd id="storage-total">—</dd></div>
+              <div class="diagnostic-wide"><dt>Power integrity</dt><dd id="system-power">—</dd></div>
+              <div class="diagnostic-wide"><dt>Power detail</dt><dd id="power-detail">—</dd></div>
+            </dl>
+          </section>
+        </div>
+      </main>
+
+      <footer class="app-footer">
+        <span>cameraQ imaging appliance</span>
+        <span>Only backend-supported settings are shown.</span>
+      </footer>
+    </div>
+    <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>

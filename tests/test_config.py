@@ -9,6 +9,7 @@ from cameraq.config import (
     TimelapseConfig,
     calculate_frame_count,
     mission_duration_seconds,
+    validate_timelapse_timing,
 )
 from cameraq.errors import ConfigurationError
 
@@ -38,19 +39,23 @@ def test_configuration_rejects_non_jpeg_format(config_service) -> None:
         config_service.propose_image({"format": "png"})
 
 
-def test_timelapse_exposure_must_not_exceed_capture_interval(config_service) -> None:
+def test_saved_capture_settings_allow_exposure_longer_than_interval(config_service) -> None:
+    saved = config_service.propose_timelapse(
+        {"interval_seconds": 5, "exposure_time_seconds": 8}
+    )
+
+    assert saved.timelapse.interval_seconds == 5
+    assert saved.timelapse.exposure_time_seconds == 8
+
+
+def test_timelapse_start_timing_rejects_exposure_longer_than_interval() -> None:
     with pytest.raises(
         ConfigurationError,
-        match="Capture Interval must be greater than or equal to Exposure Time",
+        match="Timelapse Capture Interval must be greater than or equal to Exposure Time",
     ):
-        config_service.propose_timelapse(
-            {"interval_seconds": 5, "exposure_time_seconds": 8}
-        )
+        validate_timelapse_timing(5, 8)
 
-    valid = config_service.propose_timelapse(
-        {"interval_seconds": 8, "exposure_time_seconds": 8}
-    )
-    assert valid.timelapse.exposure_time_seconds == 8
+    validate_timelapse_timing(8, 8)
 
 
 def test_mission_duration_components_convert_to_seconds() -> None:

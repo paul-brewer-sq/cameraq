@@ -45,7 +45,7 @@ The working tabs shall be:
 - Storage Status
 - System Status
 - Log
-- Capture Library (separate browser page)
+- Media Library (separate browser page)
 
 The exact responsive arrangement may change by screen width, but the names and functions should remain stable.
 
@@ -75,6 +75,14 @@ The preview area shall:
 - Avoid stretching
 - Provide a visible loading state
 - Work without a desktop preview window
+- Provide a Rule of Thirds overlay toggle that is off by default
+- Apply composition overlays only in the browser preview layer, never in MJPEG source frames or
+  saved still/time-lapse images
+- Resize overlays to the displayed image bounds for landscape, portrait, and future preview sizes
+
+The preview overlay layer shall use declarative overlay names so future crosshair, horizon, golden
+ratio, or similar aids can be added without changing camera or capture code. Overlay rendering must
+be pointer-free and low-overhead.
 
 Primary controls near the preview:
 
@@ -88,6 +96,8 @@ The Preview button shall read `Start Preview` in muted red when inactive, then r
 - Idle: `Begin Time Lapse`.
 - Scheduled: amber `Time Lapse Scheduled` status plus `Cancel Scheduled Mission`.
 - Running: blue `Time Lapse in Progress` status plus `Stop Time Lapse`.
+- Generating preview: `Generating Preview` in mission/status surfaces while capture
+  controls remain available for another mission.
 - Completed, canceled, or failed: `New Mission`.
 
 Status controls are not overloaded as cancel/stop buttons. Actions invalid for the
@@ -118,6 +128,9 @@ Operational controls:
 - Capture Still
 
 Settings shall be loaded from the backend and saved through the backend.
+Capture Still shall use the displayed Exposure Time from Capture Settings. Zero preserves automatic
+exposure; a positive value applies manual exposure only for that still and restores normal preview
+exposure afterward.
 
 ## 8. Orientation tab
 
@@ -136,7 +149,7 @@ The UI shall not simulate orientation solely with CSS.
 Operational controls:
 
 - Interval in seconds
-- Exposure Time in seconds (`0 = Auto`)
+- Exposure Time in seconds (`0 = Auto`), shared by still and time-lapse capture
 - Mission Duration as whole Hours and Minutes
 - Fixed lens focal-length helper: 6, 8, 12, 16, or 25 mm
 - Start immediately or at a Raspberry Pi local date/time
@@ -162,18 +175,20 @@ Operational status:
 Unavailable remaining time or ETA is displayed as an em dash. Completed jobs display
 zero remaining time; cancelled, failed, and not-started jobs have no ETA.
 
-The form shall display the friendly validation message `Capture Interval must be greater
-than or equal to Exposure Time.` when that relationship is invalid. The focal-length
-helper displays `500 / (5.6 × focal length)` seconds as an informational star-trail
-guideline and never blocks a longer exposure. TODO: replace it with an IMX477-specific
-model in a later sprint.
+The interval/exposure relationship is a time-lapse execution rule, not a general settings or still
+capture rule. Saving Capture Settings shall allow Exposure Time to exceed Capture Interval. When
+the operator attempts to begin or schedule a time-lapse with that relationship invalid, the form
+shall display `Timelapse Capture Interval must be greater than or equal to Exposure Time.` The
+focal-length helper displays `500 / (5.6 × focal length)` seconds as an informational star-trail
+guideline and never blocks a longer exposure. TODO: replace it with an IMX477-specific model in a
+later sprint.
 
 Hours must be a whole number zero or greater, minutes must be a whole number from 0 to
 59, and total Mission Duration must be greater than zero. Capture Interval must be
 greater than zero and Exposure Time must be zero or greater. Frame count is read-only and
 calculated by the backend as `max(1, floor(duration seconds / interval seconds))`.
-Estimates update on input without saving. The configured 10 fps planning rate is used for
-the rendered-duration estimate; v0.1 does not render video.
+Estimates update on input without saving. The configured 10 fps planning rate remains a
+legacy rendered-duration estimate; automatic preview encoding uses a fixed 30 fps.
 
 When a scheduled start is chosen, the date/time field and status copy must clearly state
 that the Raspberry Pi local clock is authoritative. The UI shows the full scheduled
@@ -233,22 +248,38 @@ The pane shall:
 - Avoid deleting the persistent log unless explicitly implemented
 - Make scheduled, started, canceled, stopped, completed, and failed mission events easy to identify
 
-## 12.1 Capture Library page
+## 12.1 Media Library page
 
-The Capture Library is linked from the control page and displays completed still JPEGs
-newest first. Every entry includes:
+The Media Library is linked from the control page and displays completed still JPEGs and
+generated timelapse preview MP4s newest first. Every card has a visible **Still** or
+**Video** indicator and a prominent creation/capture timestamp.
+
+Still cards retain:
 
 - Thumbnail
-- Filename
-- Capture timestamp
+- Exposure Time in compact seconds-oriented notation
 - Resolution
 - File size
 - Download Original action
 - Delete action
 
+The card does not display the filename. A compact manual-exposure badge may be placed over the
+thumbnail when it improves scanability without obscuring image evaluation; automatic exposures
+remain badge-free.
+
 Delete requires a native browser confirmation before sending the API request. Downloads
-return the original file. The page provides no editing, zooming, annotation, or custom
-viewer, and it does not mix time-lapse frames into the still-capture list.
+return the original file.
+
+Video cards include:
+
+- A useful timelapse-preview title
+- Creation date/time
+- 1920 × 1080 resolution and file size
+- A native HTML5 video player with controls and `preload=none`
+- Download Preview
+
+The page provides no editing, zooming, annotation, or custom still viewer, and it does
+not mix individual time-lapse frames into the Library.
 
 ## 13. Interaction behavior
 

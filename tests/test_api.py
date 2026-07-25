@@ -8,10 +8,19 @@ from pathlib import Path
 import pytest
 
 from cameraq.app import create_app
+from conftest import SuccessfulFFmpegProcess
 
 
 @pytest.fixture
-def app(tmp_path: Path, config_data: dict):
+def app(tmp_path: Path, config_data: dict, monkeypatch):
+    monkeypatch.setattr(
+        "cameraq.capture.preview_video.shutil.which",
+        lambda _name: "/usr/bin/ffmpeg",
+    )
+    monkeypatch.setattr(
+        "cameraq.capture.preview_video.subprocess.Popen",
+        SuccessfulFFmpegProcess,
+    )
     config_path = tmp_path / "config" / "cameraq.json"
     config_path.parent.mkdir()
     config_path.write_text(json.dumps(config_data), encoding="utf-8")
@@ -46,6 +55,26 @@ def test_status_and_camera_endpoints_report_backend_state(client) -> None:
     assert camera["backend"] == "mock"
 
 
+def test_production_app_registers_media_endpoint_once_at_expected_path(
+    app, client
+) -> None:
+    media_rules = [
+        rule
+        for rule in app.url_map.iter_rules()
+        if rule.endpoint == "api.media_library"
+    ]
+
+    assert len(media_rules) == 1
+    assert media_rules[0].rule == "/api/media"
+    assert "GET" in media_rules[0].methods
+    assert not any(rule.rule == "/api/api/media" for rule in app.url_map.iter_rules())
+
+    response = client.get("/api/media")
+    assert response.status_code == 200
+    assert response.content_type == "application/json"
+    assert response.get_json() == {"ok": True, "data": []}
+
+
 def test_active_mission_endpoints(client) -> None:
     assert assert_success(client.get("/api/missions/active")) is None
 
@@ -65,6 +94,66 @@ def test_still_capture_auto_creates_mission(client, app) -> None:
     assert first["frame_number"] == second["frame_number"] == 1
     assert (app.extensions["cameraq_services"].config.project_root / first["path"]).is_file()
     assert (app.extensions["cameraq_services"].config.project_root / second["path"]).is_file()
+
+
+def test_still_capture_api_accepts_manual_exposure_and_restores_auto(client, app) -> None:
+    result = assert_success(
+        client.post("/api/camera/capture", json={"exposure_time_seconds": 3.5}),
+        201,
+    )
+    active = assert_success(client.get("/api/missions/active"))
+    camera = assert_success(client.get("/api/camera/status"))
+
+    assert result["exposure_time_seconds"] == 3.5
+    assert active["exposure_time_seconds"] == 3.5
+    assert active["capture_settings"]["exposure_time_seconds"] == 3.5
+    assert camera["exposure_time_seconds"] == 0
+
+
+@pytest.mark.parametrize("exposure_time_seconds", [0, 1, 2])
+def test_saved_exposure_can_capture_still_with_shorter_interval(
+    client, exposure_time_seconds: float
+) -> None:
+    saved = assert_success(
+        client.put(
+            "/api/config/timelapse",
+            json={
+                "interval_seconds": 0.1,
+                "exposure_time_seconds": exposure_time_seconds,
+            },
+        )
+    )
+    result = assert_success(client.post("/api/camera/capture"), 201)
+
+    assert saved["timelapse"]["interval_seconds"] == 0.1
+    assert saved["timelapse"]["exposure_time_seconds"] == exposure_time_seconds
+    assert result["exposure_time_seconds"] == exposure_time_seconds
+
+
+def test_timelapse_api_rejects_exposure_longer_than_interval_at_start(client) -> None:
+    assert_success(
+        client.put(
+            "/api/config/timelapse",
+            json={"interval_seconds": 0.1, "exposure_time_seconds": 2},
+        )
+    )
+
+    response = client.post("/api/timelapse/start", json={"frame_count": 1})
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["message"] == (
+        "Timelapse Capture Interval must be greater than or equal to Exposure Time."
+    )
+
+
+def test_still_capture_api_rejects_invalid_exposure(client) -> None:
+    response = client.post(
+        "/api/camera/capture",
+        json={"exposure_time_seconds": -1},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"]["code"] == "invalid_configuration"
 
 
 def test_preview_stream_returns_mjpeg_frame(client) -> None:
@@ -108,7 +197,7 @@ def test_timelapse_api_completes_in_background(client) -> None:
     )
     deadline = time.monotonic() + 3
     terminal = started
-    while terminal["state"] in {"running", "stopping"} and time.monotonic() < deadline:
+    while terminal["state"] in {"running", "stopping", "generating_preview"} and time.monotonic() < deadline:
         time.sleep(0.02)
         terminal = assert_success(client.get("/api/timelapse/status"))
 
@@ -130,29 +219,106 @@ def test_unknown_fields_and_log_limit_are_rejected(client) -> None:
 def test_primary_controls_are_stateful_and_capture_remains_momentary(client) -> None:
     html = client.get("/").get_data(as_text=True)
     controls = html.split('<div class="primary-controls"', 1)[1].split(
-        '<div class="settings-grid">', 1
+        '<section id="capture-panel"', 1
     )[0]
     css = client.get("/static/styles.css").get_data(as_text=True)
     javascript = client.get("/static/app.js").get_data(as_text=True)
 
     assert 'id="preview-toggle"' in controls
-    assert ">Start Preview</button>" in controls
+    assert "<span>Start Preview</span>" in controls
     assert 'id="capture-still"' in controls
     assert 'id="timelapse-toggle"' in controls
-    assert ">Begin Time Lapse</button>" in controls
+    assert "<span>Begin Timelapse</span>" in controls
     assert 'id="timelapse-stop"' in controls
-    assert ">Stop Time Lapse</button>" in controls
+    assert ">Stop Timelapse</button>" in controls
     assert 'id="start-preview"' not in controls
     assert 'id="stop-preview"' not in controls
     assert 'id="start-timelapse"' not in controls
     assert 'id="stop-timelapse"' not in controls
-    assert ".button.state-inactive" in css
-    assert "--danger-action-bg" in css
-    assert "background: #a82f3a" not in css
-    assert ".button.state-active" in css
-    assert "background: #287b3c" in css
+    assert ".button.start-action" in css
+    assert ".button.stop-action" in css
+    assert ".button.state-running" in css
     assert '"Cancel Scheduled Mission"' in javascript
-    assert '"New Mission"' in javascript
+    assert '"Begin Timelapse"' in javascript
+    assert '"New Mission"' not in javascript
+    assert "ui.missionForm" not in javascript
+
+
+def test_primary_navigation_and_dedicated_settings_help_pages(client) -> None:
+    controls = client.get("/").get_data(as_text=True)
+    settings = client.get("/settings").get_data(as_text=True)
+    help_page = client.get("/help").get_data(as_text=True)
+    settings_javascript = client.get("/static/settings.js").get_data(as_text=True)
+
+    for html in (controls, settings, help_page):
+        assert 'href="/"' in html
+        assert 'href="/library"' in html
+        assert 'href="/settings"' in html
+        assert 'href="/help"' in html
+
+    assert 'id="mission-form"' not in controls
+    assert 'id="image-form"' not in controls
+    assert 'id="orientation-form"' not in controls
+    assert 'id="image-form"' in settings
+    assert 'id="orientation-form"' in settings
+    assert 'id="camera-diagnostics-heading"' in settings
+    assert 'id="system-diagnostics-heading"' in settings
+    assert "/api/config/image" in settings_javascript
+    assert "/api/config/orientation" in settings_javascript
+    assert "Quick start" in help_page
+    assert "Schedule on the appliance" in help_page
+
+
+def test_redesigned_preview_preserves_full_frame_and_shows_capture_metadata(client) -> None:
+    html = client.get("/").get_data(as_text=True)
+    css = client.get("/static/styles.css").get_data(as_text=True)
+    javascript = client.get("/static/app.js").get_data(as_text=True)
+
+    assert 'id="preview-resolution"' in html
+    assert 'id="jpeg-quality-label"' in html
+    assert "object-fit: contain" in css
+    assert "previewFrame.style.aspectRatio" in javascript
+    assert "camera.configured_resolution" in javascript
+    assert "config.image.jpeg_quality" in javascript
+
+
+def test_rule_of_thirds_is_a_default_off_browser_preview_overlay(client) -> None:
+    html = client.get("/").get_data(as_text=True)
+    css = client.get("/static/styles.css").get_data(as_text=True)
+    javascript = client.get("/static/app.js").get_data(as_text=True)
+
+    assert 'data-preview-overlay="rule-of-thirds" hidden' in html
+    assert 'data-preview-overlay-toggle="rule-of-thirds"' in html
+    assert 'id="rule-of-thirds-toggle"' in html
+    assert 'aria-pressed="false"' in html
+    assert 'id="preview-refresh"' in html
+    assert ".preview-overlays" in css
+    assert "pointer-events: none" in css
+    assert ".overlay-line.one-third.vertical" in css
+    assert ".overlay-line.two-thirds.horizontal" in css
+    assert "setPreviewOverlay" in javascript
+    assert "syncPreviewOverlayBounds" in javascript
+    assert "preview_resolution" in javascript
+    assert "ResizeObserver" in javascript
+
+
+def test_capture_still_sends_the_displayed_exposure_time(client) -> None:
+    javascript = client.get("/static/app.js").get_data(as_text=True)
+
+    assert 'body: { exposure_time_seconds: exposure }' in javascript
+    assert '"Still image captured with auto exposure"' in javascript
+
+
+def test_ui_applies_interval_exposure_relationship_only_to_timelapse_start(client) -> None:
+    javascript = client.get("/static/app.js").get_data(as_text=True)
+    message = "Timelapse Capture Interval must be greater than or equal to Exposure Time."
+
+    assert "function captureSettingsValidationMessage" in javascript
+    assert "function validateCaptureSettings" in javascript
+    assert "function validateTimelapseStart" in javascript
+    assert javascript.count(message) == 1
+    assert "if (!validateCaptureSettings()) return;" in javascript
+    assert "if (!validateTimelapseStart({ requireSchedule: true })) return;" in javascript
 
 
 def test_mission_duration_inputs_replace_editable_frame_count(client) -> None:
@@ -166,6 +332,7 @@ def test_mission_duration_inputs_replace_editable_frame_count(client) -> None:
     assert 'id="estimated-video-duration"' in html
     assert 'id="frame-count"' not in html
     assert "updateMissionEstimates" in javascript
+    assert "preview at 30 fps" in javascript
 
 
 def test_duration_api_calculates_frames_and_rejects_invalid_components(client) -> None:
@@ -304,9 +471,10 @@ def test_status_bar_maps_backend_mission_states_and_countdown_transition(client)
     assert 'id="mission-badge"' in html
     assert 'id="job-starts-in"' in html
     for state, label in (
-        ("not_started", "No Mission"),
+        ("not_started", "Idle"),
         ("scheduled", "Scheduled"),
-        ("running", "Running"),
+        ("running", "Capturing"),
+        ("generating_preview", "Generating Preview"),
         ("completed", "Completed"),
         ("failed", "Failed"),
     ):
@@ -314,6 +482,8 @@ def test_status_bar_maps_backend_mission_states_and_countdown_transition(client)
     assert 'ui.jobStartsIn.textContent = "Starting…"' in javascript
     assert "pollFast();" in javascript
     assert "setInterval(updateScheduledCountdown, 1000)" in javascript
+    assert "Frame capture is complete." in javascript
+    assert "Original JPEG frames remain available." in javascript
 
 
 def test_past_scheduled_start_returns_friendly_validation_error(client) -> None:
@@ -334,7 +504,10 @@ def test_past_scheduled_start_returns_friendly_validation_error(client) -> None:
 
 
 def test_capture_library_lists_downloads_thumbnails_and_deletes_original(client, app) -> None:
-    captured = assert_success(client.post("/api/camera/capture"), 201)
+    captured = assert_success(
+        client.post("/api/camera/capture", json={"exposure_time_seconds": 0.5}),
+        201,
+    )
 
     captures = assert_success(client.get("/api/captures"))
     item = captures[0]
@@ -344,6 +517,7 @@ def test_capture_library_lists_downloads_thumbnails_and_deletes_original(client,
 
     assert item["filename"] == "frame_000001.jpg"
     assert item["captured_at"]
+    assert item["exposure_time_seconds"] == 0.5
     assert item["resolution"] == {"width": 640, "height": 480}
     assert item["size_bytes"] > 0
     assert thumbnail.status_code == 200
@@ -360,11 +534,203 @@ def test_capture_library_lists_downloads_thumbnails_and_deletes_original(client,
     ).exists()
 
 
+def test_media_library_lists_and_serves_stills_and_timelapse_videos(client) -> None:
+    assert_success(client.post("/api/camera/capture"), 201)
+    started = assert_success(
+        client.post(
+            "/api/timelapse/start",
+            json={"interval_seconds": 0.1, "frame_count": 2},
+        ),
+        201,
+    )
+    deadline = time.monotonic() + 3
+    status = started
+    while status["state"] in {
+        "running",
+        "stopping",
+        "generating_preview",
+    } and time.monotonic() < deadline:
+        time.sleep(0.01)
+        status = assert_success(client.get("/api/timelapse/status"))
+
+    items = assert_success(client.get("/api/media"))
+    assert {item["media_type"] for item in items} == {"still", "video"}
+    video = next(item for item in items if item["media_type"] == "video")
+    assert video["title"] == "Timelapse Preview"
+    assert video["resolution"] == {"width": 1920, "height": 1080}
+    assert video["size_bytes"] > 0
+
+    base = f"/api/videos/{video['mission_id']}/{video['filename']}"
+    streamed = client.get(base)
+    ranged = client.get(base, headers={"Range": "bytes=0-7"})
+    downloaded = client.get(f"{base}/download")
+    assert streamed.status_code == 200
+    assert streamed.mimetype == "video/mp4"
+    assert ranged.status_code == 206
+    assert ranged.headers["Accept-Ranges"] == "bytes"
+    assert downloaded.status_code == 200
+    assert downloaded.mimetype == "video/mp4"
+    assert "attachment" in downloaded.headers["Content-Disposition"]
+
+
+def test_media_endpoint_lists_still_from_legacy_metadata(client, app) -> None:
+    captured = assert_success(client.post("/api/camera/capture"), 201)
+    root = app.extensions["cameraq_services"].config.project_root
+    metadata_path = root / captured["mission_path"] / "mission.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["schema_version"] = 3
+    for field in (
+        "frame_capture_completed",
+        "frame_capture_completed_at",
+        "preview_video_state",
+        "preview_video_filename",
+        "preview_video_path",
+        "preview_video_encoding_started_at",
+        "preview_video_encoding_completed_at",
+        "preview_video_error",
+    ):
+        metadata.pop(field, None)
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    items = assert_success(client.get("/api/media"))
+
+    assert len(items) == 1
+    assert items[0]["mission_id"] == captured["mission_id"]
+    assert items[0]["media_type"] == "still"
+
+
+def test_media_endpoint_excludes_incomplete_and_failed_preview_files(
+    client, app
+) -> None:
+    storage = app.extensions["cameraq_services"].storage
+    common = {
+        "mission_type": "timelapse",
+        "camera": {"model": "Mock Camera", "resolution": {"width": 640, "height": 480}},
+        "image_settings": {"width": 640, "height": 480},
+        "orientation": {"rotation": 0},
+        "capture_settings": {"interval_seconds": 1, "frame_count": 1},
+    }
+    processing = storage.create_mission("processing", **common)
+    processing_path = storage.preview_video_path(processing["mission_id"])
+    processing_path.write_bytes(b"partial mp4 output")
+    storage.update_active(
+        status="generating_preview",
+        frame_capture_completed=True,
+        preview_video_state="processing",
+    )
+
+    failed = storage.create_mission("failed-preview", **common)
+    failed_path = storage.preview_video_path(failed["mission_id"])
+    failed_path.write_bytes(b"\x00\x00\x00\x18ftypisompartial")
+    storage.update_active(
+        status="completed",
+        frame_capture_completed=True,
+        preview_video_state="failed",
+        preview_video_error="mock failure",
+    )
+
+    items = assert_success(client.get("/api/media"))
+
+    assert not any(item["media_type"] == "video" for item in items)
+    assert client.get(
+        f"/api/videos/{processing['mission_id']}/preview_1080p.mp4"
+    ).status_code == 404
+    assert client.get(
+        f"/api/videos/{failed['mission_id']}/preview_1080p.mp4"
+    ).status_code == 404
+
+
+def test_status_warns_when_capture_succeeds_but_preview_generation_fails(
+    client, app
+) -> None:
+    app.extensions["cameraq_services"].capture._preview_video._ffmpeg_locator = (
+        lambda _name: None
+    )
+    assert_success(
+        client.post(
+            "/api/timelapse/start",
+            json={"interval_seconds": 0.1, "frame_count": 1},
+        ),
+        201,
+    )
+    deadline = time.monotonic() + 3
+    status = assert_success(client.get("/api/timelapse/status"))
+    while status["state"] in {
+        "running",
+        "stopping",
+        "generating_preview",
+    } and time.monotonic() < deadline:
+        time.sleep(0.01)
+        status = assert_success(client.get("/api/timelapse/status"))
+
+    summary = assert_success(client.get("/api/status"))
+    assert status["state"] == "completed"
+    assert status["frame_capture_completed"] is True
+    assert status["preview_video_state"] == "failed"
+    assert any(
+        warning["code"] == "preview_generation_failed"
+        for warning in summary["warnings"]
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/videos/../preview_1080p.mp4",
+        "/api/videos/not-a-mission/preview_1080p.mp4",
+        "/api/videos/not-a-mission/other.mp4",
+        "/api/videos/%2e%2e%2fetc/preview_1080p.mp4",
+    ],
+)
+def test_video_routes_reject_invalid_or_traversal_paths(client, path: str) -> None:
+    response = client.get(path)
+
+    assert response.status_code == 404
+    assert response.content_type == "application/json"
+    assert response.get_json()["ok"] is False
+
+
 def test_capture_library_page_uses_confirmation_and_original_only_actions(client) -> None:
     html = client.get("/library").get_data(as_text=True)
     javascript = client.get("/static/library.js").get_data(as_text=True)
+    css = client.get("/static/styles.css").get_data(as_text=True)
 
-    assert "Capture Library" in html
+    assert "Media Library" in html
+    assert "lightweight 1080p timelapse previews" in html
+    assert 'href="/settings"' in html
+    assert 'href="/help"' in html
     assert "Download Original" in javascript
+    assert "Download Preview" in javascript
     assert "window.confirm" in javascript
     assert "zoom" not in html.lower()
+    assert "formatCaptureTimestamp" in javascript
+    assert "formatExposureSeconds" in javascript
+    assert 'detail("Exposure", formatExposureSeconds(item.exposure_time_seconds))' in javascript
+    assert "card.append(header, thumbnailFrame, content)" in javascript
+    assert 'video.preload = "none"' in javascript
+    assert 'mediaType.textContent = isVideo ? "Video" : "Still"' in javascript
+    assert 'render(await api("/api/media"' in javascript
+    assert "title.textContent = item.filename" not in javascript
+    assert "Thumbnail of ${item.filename}" not in javascript
+    assert "Delete ${item.filename}" not in javascript
+    assert ".capture-card-header" in css
+    assert ".capture-exposure-badge" in css
+
+
+def test_media_library_frontend_sanitizes_non_json_http_errors(client) -> None:
+    javascript = client.get("/static/library.js").get_data(as_text=True)
+    api_source = javascript.split("async function api", 1)[1].split(
+        "function formatBytes", 1
+    )[0]
+
+    assert api_source.index("if (!response.ok)") < api_source.index(
+        "response.json()"
+    )
+    assert 'response.headers.get("content-type")' in api_source
+    assert "await response.text()" in api_source
+    assert 'console.error("Media Library request failed"' in api_source
+    assert "responseText.slice(0, 1000)" in api_source
+    assert "`${failureContext} Server returned HTTP ${response.status}.`" in api_source
+    assert '"Unable to load the Media Library."' in javascript
+    assert 'render(await api("/api/media"' in javascript
+    assert 'message.textContent = error.message' in javascript

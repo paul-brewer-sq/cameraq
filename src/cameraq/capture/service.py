@@ -7,7 +7,14 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from cameraq.camera.service import CameraService
-from cameraq.config import ConfigService, TimelapseConfig, mission_duration_seconds
+from cameraq.capture.preview_video import PreviewVideoService
+from cameraq.config import (
+    ConfigService,
+    TimelapseConfig,
+    mission_duration_seconds,
+    validate_exposure_time_seconds,
+    validate_timelapse_timing,
+)
 from cameraq.errors import CameraQError, StateConflictError
 from cameraq.storage import StorageService
 
@@ -24,6 +31,8 @@ class CaptureService:
         *,
         now_provider: Callable[[], datetime] | None = None,
         scheduler_poll_seconds: float = 0.25,
+        ffmpeg_locator: Callable[[str], str | None] | None = None,
+        preview_process_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._camera = camera
         self._storage = storage
@@ -40,6 +49,13 @@ class CaptureService:
         self._ended_monotonic: float | None = None
         self._estimated_completion_monotonic: float | None = None
         self._status = self._idle_status()
+        self._preview_video = PreviewVideoService(
+            storage,
+            logger,
+            update_callback=self._preview_video_updated,
+            ffmpeg_locator=ffmpeg_locator,
+            process_factory=preview_process_factory,
+        )
         self._restore_persisted_mission()
 
     @staticmethod
@@ -63,6 +79,11 @@ class CaptureService:
             "estimated_completion_at": None,
             "destination": None,
             "error": None,
+            "frame_capture_completed": False,
+            "preview_video_state": "not_applicable",
+            "preview_video_filename": None,
+            "preview_video_path": None,
+            "preview_video_error": None,
         }
 
     def _now(self) -> datetime:
@@ -130,6 +151,38 @@ class CaptureService:
         mission = self._storage.active()
         if mission is None or mission.get("mission_type") != "timelapse":
             return
+        if (
+            mission.get("status") == "completed"
+            and mission.get("frame_capture_completed") is True
+        ):
+            stored_settings = mission.get("capture_settings") or {}
+            try:
+                settings = (
+                    TimelapseConfig.from_dict(stored_settings)
+                    if stored_settings
+                    else self._config.get().timelapse
+                )
+                settings_status = self._settings_status(settings)
+            except Exception:
+                settings_status = self._settings_status(self._config.get().timelapse)
+            self._status = {
+                "state": "completed",
+                "mission_id": mission.get("mission_id"),
+                "frames_captured": mission.get("frames_captured", 0),
+                **settings_status,
+                "scheduled_start_at": mission.get("scheduled_start_at"),
+                "started_at": mission.get("started_at"),
+                "last_frame_at": mission.get("last_frame_at"),
+                "estimated_completion_at": None,
+                "destination": mission.get("storage_path"),
+                "error": None,
+                "frame_capture_completed": True,
+                "preview_video_state": mission.get("preview_video_state", "failed"),
+                "preview_video_filename": mission.get("preview_video_filename"),
+                "preview_video_path": mission.get("preview_video_path"),
+                "preview_video_error": mission.get("preview_video_error"),
+            }
+            return
         if mission.get("status") == "running":
             ended_at = self._now_iso()
             message = "The running time-lapse was interrupted by an application restart."
@@ -141,6 +194,10 @@ class CaptureService:
                 frames_captured=mission.get("frames_captured", 0),
                 destination=mission.get("storage_path"),
                 error=message,
+                frame_capture_completed=False,
+                preview_video_state=mission.get(
+                    "preview_video_state", "awaiting_capture"
+                ),
             )
             self._logger.error("%s Mission: %s", message, mission.get("mission_id"))
             return
@@ -169,6 +226,10 @@ class CaptureService:
                 mission_id=mission.get("mission_id"),
                 destination=mission.get("storage_path"),
                 error=str(exc),
+                frame_capture_completed=False,
+                preview_video_state=mission.get(
+                    "preview_video_state", "awaiting_capture"
+                ),
             )
             self._logger.exception(
                 "Scheduled time-lapse could not be restored: %s", mission.get("mission_id")
@@ -186,6 +247,13 @@ class CaptureService:
             "estimated_completion_at": None,
             "destination": mission.get("storage_path"),
             "error": None,
+            "frame_capture_completed": False,
+            "preview_video_state": mission.get(
+                "preview_video_state", "awaiting_capture"
+            ),
+            "preview_video_filename": mission.get("preview_video_filename"),
+            "preview_video_path": mission.get("preview_video_path"),
+            "preview_video_error": mission.get("preview_video_error"),
         }
         self._start_scheduler_thread(settings, scheduled)
         self._logger.info(
@@ -231,26 +299,50 @@ class CaptureService:
             capture_settings=(timelapse_settings or config.timelapse).to_dict(),
         )
 
-    def capture_still(self, mission_name: str | None = None) -> dict[str, Any]:
+    def capture_still(
+        self,
+        mission_name: str | None = None,
+        exposure_time_seconds: Any = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if self._status["state"] in self.ACTIVE_STATES:
                 raise StateConflictError(
                     "timelapse_active", "A still cannot be captured while a time-lapse is active."
                 )
+            configured_capture = self._config.get().timelapse
+            selected_exposure = validate_exposure_time_seconds(
+                configured_capture.exposure_time_seconds
+                if exposure_time_seconds is None
+                else exposure_time_seconds
+            )
+            still_capture_settings = configured_capture.to_dict()
+            still_capture_settings["exposure_time_seconds"] = selected_exposure
             mission = self._create_mission(
                 mission_name if mission_name is not None else "still-capture",
                 mission_type="still",
             )
             started_at = self._now_iso()
             started_monotonic = time.monotonic()
-            self._storage.update_active(status="running", started_at=started_at)
+            self._storage.update_active(
+                status="running",
+                started_at=started_at,
+                capture_settings=still_capture_settings,
+            )
             self._logger.info(
-                "Still capture mission started: %s (path=%s)",
+                "Still capture mission started: %s (path=%s, exposure_seconds=%.3f)",
                 mission["mission_id"],
                 mission["storage_path"],
+                selected_exposure,
             )
             try:
-                result = self._capture_frame(timelapse=False)
+                self._preview_video.suspend_for_capture()
+                try:
+                    result = self._capture_frame(
+                        timelapse=False,
+                        exposure_time_seconds=selected_exposure,
+                    )
+                finally:
+                    self._preview_video.resume_after_capture()
             except Exception:
                 ended_at = self._now_iso()
                 actual_duration = round(max(0.0, time.monotonic() - started_monotonic), 3)
@@ -267,6 +359,8 @@ class CaptureService:
                 status="completed",
                 ended_at=result["captured_at"],
                 actual_duration_seconds=actual_duration,
+                frame_capture_completed=True,
+                frame_capture_completed_at=result["captured_at"],
             )
             self._logger.info(
                 "Still capture mission completed: %s (image=%s)",
@@ -275,12 +369,22 @@ class CaptureService:
             )
             result["mission_id"] = mission["mission_id"]
             result["mission_path"] = mission["storage_path"]
+            result["exposure_time_seconds"] = selected_exposure
             return result
 
-    def _capture_frame(self, *, timelapse: bool) -> dict[str, Any]:
+    def _capture_frame(
+        self,
+        *,
+        timelapse: bool,
+        exposure_time_seconds: float = 0.0,
+    ) -> dict[str, Any]:
         temporary, final_path, sequence = self._storage.allocate_image()
         try:
-            self._camera.capture_file(temporary, timelapse=timelapse)
+            self._camera.capture_file(
+                temporary,
+                timelapse=timelapse,
+                exposure_time_seconds=exposure_time_seconds,
+            )
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise CameraQError("capture_failed", "Camera produced an empty image.", 500)
             self._storage.commit_image(temporary, final_path)
@@ -338,6 +442,10 @@ class CaptureService:
             else:
                 settings_values["duration_seconds"] = defaults.duration_seconds
             settings = TimelapseConfig.from_dict(settings_values)
+            validate_timelapse_timing(
+                settings.interval_seconds,
+                settings.exposure_time_seconds,
+            )
             scheduled = self._parse_scheduled_start(scheduled_start_at, require_future=True)
             mission = self._create_mission(
                 mission_name if mission_name is not None else "timelapse",
@@ -358,6 +466,13 @@ class CaptureService:
                 "estimated_completion_at": None,
                 "destination": mission["storage_path"],
                 "error": None,
+                "frame_capture_completed": False,
+                "preview_video_state": "awaiting_capture",
+                "preview_video_filename": StorageService.PREVIEW_VIDEO_FILENAME,
+                "preview_video_path": (
+                    f"images/{StorageService.PREVIEW_VIDEO_FILENAME}"
+                ),
+                "preview_video_error": None,
             }
 
             if scheduled is not None:
@@ -441,6 +556,7 @@ class CaptureService:
         started = self._now()
         capture_span = settings.capture_span_seconds
         camera_started = False
+        self._preview_video.suspend_for_capture()
         try:
             self._camera.begin_timelapse(settings.exposure_time_seconds)
             camera_started = True
@@ -484,6 +600,7 @@ class CaptureService:
             self._logger.exception(
                 "Time-lapse mission failed to start: %s", self._status["mission_id"]
             )
+            self._preview_video.resume_after_capture()
             return False
 
     def _run_timelapse(self, settings: TimelapseConfig) -> None:
@@ -521,27 +638,60 @@ class CaptureService:
                 else round(max(0.0, ended_monotonic - self._started_monotonic), 3)
             )
             cancelled_at = ended_at if terminal_state == "cancelled" else None
-            self._storage.update_active(
-                status=terminal_state,
-                ended_at=ended_at,
-                cancelled_at=cancelled_at,
-                actual_duration_seconds=actual_duration,
-            )
-            with self._lock:
-                self._ended_monotonic = ended_monotonic
-                self._estimated_completion_monotonic = None
-                self._status["state"] = terminal_state
-                self._status["estimated_completion_at"] = None
-                frames = self._status["frames_captured"]
-                mission_id = self._status["mission_id"]
+            try:
+                if terminal_state == "completed":
+                    self._storage.update_active(
+                        status="generating_preview",
+                        ended_at=None,
+                        cancelled_at=None,
+                        actual_duration_seconds=actual_duration,
+                        frame_capture_completed=True,
+                        frame_capture_completed_at=ended_at,
+                        preview_video_state="queued",
+                        preview_video_filename=StorageService.PREVIEW_VIDEO_FILENAME,
+                        preview_video_path=(
+                            f"images/{StorageService.PREVIEW_VIDEO_FILENAME}"
+                        ),
+                        preview_video_error=None,
+                    )
+                else:
+                    self._storage.update_active(
+                        status=terminal_state,
+                        ended_at=ended_at,
+                        cancelled_at=cancelled_at,
+                        actual_duration_seconds=actual_duration,
+                        frame_capture_completed=False,
+                    )
+                with self._lock:
+                    self._ended_monotonic = ended_monotonic
+                    self._estimated_completion_monotonic = None
+                    self._status["state"] = (
+                        "generating_preview"
+                        if terminal_state == "completed"
+                        else terminal_state
+                    )
+                    self._status["estimated_completion_at"] = None
+                    self._status["frame_capture_completed"] = (
+                        terminal_state == "completed"
+                    )
+                    self._status["preview_video_state"] = (
+                        "queued"
+                        if terminal_state == "completed"
+                        else self._status.get("preview_video_state")
+                    )
+                    frames = self._status["frames_captured"]
+                    mission_id = self._status["mission_id"]
+            finally:
+                self._preview_video.resume_after_capture()
             ended = datetime.fromisoformat(ended_at)
             if terminal_state == "completed":
                 self._logger.info(
-                    "Time-lapse completed at %s after %s frames. Mission: %s.",
+                    "Time-lapse frame capture completed at %s after %s frames; preview generation queued. Mission: %s.",
                     self._format_local_event_time(ended),
                     frames,
                     mission_id,
                 )
+                self._preview_video.enqueue(mission_id)
             elif terminal_state == "cancelled":
                 self._logger.info(
                     "Running time-lapse stopped at %s after %s frames. Mission: %s.",
@@ -596,7 +746,7 @@ class CaptureService:
                 frame_based_remaining = frames_remaining * result["interval_seconds"]
                 remaining = min(scheduled_remaining, frame_based_remaining)
                 result["remaining_seconds"] = round(remaining, 1)
-            elif result["state"] == "completed":
+            elif result["state"] in {"generating_preview", "completed"}:
                 result["remaining_seconds"] = 0.0
             else:
                 result["remaining_seconds"] = None
@@ -636,3 +786,27 @@ class CaptureService:
             thread.join(timeout=5)
         if self._camera.timelapse_active:
             self._camera.end_timelapse(failed=False)
+        self._preview_video.shutdown()
+
+    def _preview_video_updated(
+        self, mission_id: str, metadata: dict[str, Any]
+    ) -> None:
+        with self._lock:
+            if self._status.get("mission_id") != mission_id:
+                return
+            preview_state = metadata.get("preview_video_state")
+            self._status.update(
+                state=(
+                    "completed"
+                    if metadata.get("status") == "completed"
+                    else "generating_preview"
+                ),
+                frame_capture_completed=metadata.get(
+                    "frame_capture_completed", True
+                ),
+                preview_video_state=preview_state,
+                preview_video_filename=metadata.get("preview_video_filename"),
+                preview_video_path=metadata.get("preview_video_path"),
+                preview_video_error=metadata.get("preview_video_error"),
+                error=None,
+            )

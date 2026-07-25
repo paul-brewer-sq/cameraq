@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import asdict
 from datetime import datetime, timedelta
 
 import pytest
@@ -11,12 +12,17 @@ from cameraq.camera.service import CameraService
 from cameraq.capture import CaptureService
 from cameraq.errors import CameraQError, ConfigurationError, StateConflictError
 from cameraq.storage import StorageService
+from conftest import SuccessfulFFmpegProcess
 
 
 def make_capture_services(config_service, recording_logger, **capture_options):
     camera = CameraService(MockCameraBackend(), config_service.get(), recording_logger)
     camera.initialize()
     storage = StorageService(config_service, recording_logger)
+    capture_options.setdefault("ffmpeg_locator", lambda _name: "/usr/bin/ffmpeg")
+    capture_options.setdefault(
+        "preview_process_factory", SuccessfulFFmpegProcess
+    )
     capture = CaptureService(
         camera, storage, config_service, recording_logger, **capture_options
     )
@@ -38,7 +44,7 @@ def wait_for_terminal(capture: CaptureService, timeout: float = 3) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = capture.status()
-        if status["state"] not in {"running", "stopping"}:
+        if status["state"] not in {"running", "stopping", "generating_preview"}:
             return status
         time.sleep(0.01)
     raise AssertionError(f"Time-lapse did not stop: {capture.status()}")
@@ -83,6 +89,133 @@ def test_still_capture_auto_creates_default_mission(config_service, recording_lo
     camera.shutdown()
 
 
+def test_still_capture_applies_manual_exposure_temporarily_and_resumes_preview(
+    config_service, recording_logger
+) -> None:
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
+    camera.start_preview()
+    backend = camera._backend
+    original_set_exposure = backend.set_exposure
+    original_capture_file = backend.capture_file
+    events = []
+
+    def record_exposure(value: float) -> None:
+        events.append(("exposure", value))
+        original_set_exposure(value)
+
+    def record_capture(path) -> None:
+        events.append(("capture", backend.info()["exposure_time_seconds"]))
+        original_capture_file(path)
+
+    backend.set_exposure = record_exposure
+    backend.capture_file = record_capture
+
+    result = capture.capture_still(exposure_time_seconds=2.5)
+
+    assert events == [
+        ("exposure", 2.5),
+        ("capture", 2.5),
+        ("exposure", 0.0),
+    ]
+    assert result["exposure_time_seconds"] == 2.5
+    assert storage.active()["exposure_time_seconds"] == 2.5
+    assert storage.active()["capture_settings"]["exposure_time_seconds"] == 2.5
+    assert camera.preview_active is True
+    assert camera.state == "previewing"
+    assert camera.status()["exposure_time_seconds"] == 0
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_still_capture_auto_exposure_preserves_existing_capture_behavior(
+    config_service, recording_logger
+) -> None:
+    camera, _storage, capture = make_capture_services(config_service, recording_logger)
+    backend = camera._backend
+
+    def unexpected_exposure_change(_value: float) -> None:
+        raise AssertionError("Auto still capture unexpectedly changed exposure controls")
+
+    backend.set_exposure = unexpected_exposure_change
+
+    result = capture.capture_still(exposure_time_seconds=0)
+
+    assert result["exposure_time_seconds"] == 0
+    assert camera.state == "idle"
+    capture.shutdown()
+    camera.shutdown()
+
+
+@pytest.mark.parametrize("exposure_time_seconds", [0, 1, 2])
+def test_still_capture_ignores_shorter_saved_timelapse_interval(
+    config_service, recording_logger, exposure_time_seconds: float
+) -> None:
+    updated = config_service.propose_timelapse(
+        {
+            "interval_seconds": 0.1,
+            "exposure_time_seconds": exposure_time_seconds,
+        }
+    )
+    config_service.replace(updated)
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
+
+    result = capture.capture_still()
+
+    assert result["exposure_time_seconds"] == exposure_time_seconds
+    assert storage.active()["capture_settings"]["interval_seconds"] == 0.1
+    assert storage.active()["capture_settings"]["exposure_time_seconds"] == exposure_time_seconds
+    assert camera.status()["exposure_time_seconds"] == 0
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_still_capture_uses_saved_exposure_when_no_override_is_supplied(
+    config_service, recording_logger
+) -> None:
+    updated = config_service.propose_timelapse(
+        {"interval_seconds": 2, "exposure_time_seconds": 1.5}
+    )
+    config_service.replace(updated)
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
+
+    result = capture.capture_still()
+
+    assert result["exposure_time_seconds"] == 1.5
+    assert storage.active()["exposure_time_seconds"] == 1.5
+    assert camera.status()["exposure_time_seconds"] == 0
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_failed_manual_still_restores_auto_exposure(
+    config_service, recording_logger
+) -> None:
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
+    backend = camera._backend
+    original_set_exposure = backend.set_exposure
+    exposure_changes = []
+
+    def record_exposure(value: float) -> None:
+        exposure_changes.append(value)
+        original_set_exposure(value)
+
+    def fail_capture(_path) -> None:
+        raise RuntimeError("sensor timed out")
+
+    backend.set_exposure = record_exposure
+    backend.capture_file = fail_capture
+
+    with pytest.raises(CameraQError) as raised:
+        capture.capture_still(exposure_time_seconds=4)
+
+    assert raised.value.code == "capture_failed"
+    assert exposure_changes == [4.0, 0.0]
+    assert backend.info()["exposure_time_seconds"] == 0
+    assert storage.active()["status"] == "failed"
+    capture.shutdown()
+    camera.shutdown()
+
+
 def test_each_still_capture_gets_a_new_one_frame_mission(
     config_service, recording_logger
 ) -> None:
@@ -107,6 +240,7 @@ def test_each_still_capture_gets_a_new_one_frame_mission(
 
 
 def test_timelapse_completes_without_blocking_caller(config_service, recording_logger) -> None:
+    SuccessfulFFmpegProcess.calls.clear()
     camera, storage, capture = make_capture_services(config_service, recording_logger)
 
     initial = capture.start_timelapse(
@@ -118,7 +252,36 @@ def test_timelapse_completes_without_blocking_caller(config_service, recording_l
     assert terminal["state"] == "completed"
     assert terminal["frames_captured"] == 3
     assert storage.active()["status"] == "completed"
+    assert storage.active()["frame_capture_completed"] is True
+    assert storage.active()["preview_video_state"] == "completed"
+    assert SuccessfulFFmpegProcess.calls
     assert camera.state == "idle"
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_preview_failure_keeps_timelapse_capture_completed(
+    config_service, recording_logger
+) -> None:
+    camera, storage, capture = make_capture_services(
+        config_service,
+        recording_logger,
+        ffmpeg_locator=lambda _name: None,
+        preview_process_factory=lambda *_args, **_kwargs: None,
+    )
+
+    capture.start_timelapse(
+        mission_name="no-ffmpeg", interval_seconds=0.1, frame_count=1
+    )
+    terminal = wait_for_terminal(capture)
+
+    assert terminal["state"] == "completed"
+    assert terminal["frame_capture_completed"] is True
+    assert terminal["error"] is None
+    assert terminal["preview_video_state"] == "failed"
+    assert "ffmpeg is not installed" in terminal["preview_video_error"]
+    assert storage.active()["status"] == "completed"
+    assert storage.active()["final_mission_state"] == "completed"
     capture.shutdown()
     camera.shutdown()
 
@@ -143,7 +306,9 @@ def test_each_timelapse_gets_a_new_mission_and_restarts_frame_numbering(
     assert first["destination"] != second["destination"]
     assert first_terminal["frames_captured"] == second_terminal["frames_captured"] == 2
     for destination in (first["destination"], second["destination"]):
-        images = sorted((config_service.project_root / destination / "images").iterdir())
+        images = sorted(
+            (config_service.project_root / destination / "images").glob("*.jpg")
+        )
         assert [image.name for image in images] == ["frame_000001.jpg", "frame_000002.jpg"]
 
     first_metadata = json.loads(
@@ -391,12 +556,60 @@ def test_scheduled_mission_survives_capture_service_restart(
     restored_camera.shutdown()
 
 
+def test_running_mission_is_marked_failed_after_application_restart(
+    config_service, recording_logger
+) -> None:
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
+    config = config_service.get()
+    capture.shutdown()
+    camera.shutdown()
+    mission = storage.create_mission(
+        "interrupted",
+        mission_type="timelapse",
+        camera={
+            "model": "cameraQ Synthetic Camera",
+            "backend": "mock",
+            "resolution": {
+                "width": config.image.width,
+                "height": config.image.height,
+            },
+        },
+        image_settings=asdict(config.image),
+        orientation=asdict(config.orientation),
+        capture_settings=config.timelapse.to_dict(),
+    )
+    storage.update_active(
+        status="running",
+        started_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        frames_captured=3,
+    )
+
+    restored_camera, restored_storage, restored_capture = make_capture_services(
+        config_service, recording_logger
+    )
+    restored = restored_capture.status()
+    metadata = restored_storage.active()
+
+    assert restored["state"] == "failed"
+    assert restored["mission_id"] == mission["mission_id"]
+    assert restored["frames_captured"] == 3
+    assert "interrupted by an application restart" in restored["error"]
+    assert metadata["status"] == "failed"
+    assert metadata["ended_at"] is not None
+    assert metadata["errors"][-1] == restored["error"]
+    restored_capture.shutdown()
+    restored_camera.shutdown()
+
+
 def test_exposure_validation_applies_to_mission_start(
     config_service, recording_logger
 ) -> None:
     camera, storage, capture = make_capture_services(config_service, recording_logger)
 
-    with pytest.raises(ConfigurationError, match="Capture Interval"):
+    with pytest.raises(
+        ConfigurationError,
+        match="Timelapse Capture Interval must be greater than or equal to Exposure Time",
+    ):
         capture.start_timelapse(
             mission_name="invalid-exposure",
             interval_seconds=2,
@@ -503,7 +716,7 @@ def test_immediate_and_scheduled_mission_metadata_include_sprint_fields(
     assert immediate_metadata["scheduled_start_at"] is None
     assert immediate_metadata["started_at"] is not None
     assert immediate_metadata["ended_at"] is not None
-    assert immediate_metadata["schema_version"] == 3
+    assert immediate_metadata["schema_version"] == 4
     assert immediate_metadata["requested_duration_seconds"] == 0.1
     assert immediate_metadata["requested_duration_hours"] == 0
     assert immediate_metadata["requested_duration_minutes"] == 0
@@ -518,6 +731,9 @@ def test_immediate_and_scheduled_mission_metadata_include_sprint_fields(
     assert immediate_metadata["estimated_video_duration_seconds"] == 0.1
     assert immediate_metadata["final_mission_state"] == "completed"
     assert immediate_metadata["cancelled_at"] is None
+    assert immediate_metadata["frame_capture_completed"] is True
+    assert immediate_metadata["preview_video_state"] == "completed"
+    assert immediate_metadata["preview_video_path"] == "images/preview_1080p.mp4"
 
     assert scheduled_metadata["mission_id"] == scheduled["mission_id"]
     assert scheduled_metadata["status"] == "scheduled"

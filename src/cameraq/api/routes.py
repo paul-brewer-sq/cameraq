@@ -51,6 +51,14 @@ def application_status():
         warnings.append({"code": "camera_unavailable", "message": camera["initialization_error"] or "Camera unavailable."})
     if storage["warning"]:
         warnings.append({"code": "storage_warning", "message": "Available storage is below the configured threshold."})
+    if timelapse.get("preview_video_state") == "failed":
+        warnings.append(
+            {
+                "code": "preview_generation_failed",
+                "message": timelapse.get("preview_video_error")
+                or "Frame capture succeeded, but preview generation failed.",
+            }
+        )
     return success(
         {
             "version": __version__,
@@ -105,8 +113,14 @@ def preview_stream():
 @api.post("/camera/capture")
 def capture_still():
     data = json_body(required=False)
-    allow_fields(data, {"mission_name"})
-    return success(services().capture.capture_still(data.get("mission_name")), 201)
+    allow_fields(data, {"mission_name", "exposure_time_seconds"})
+    return success(
+        services().capture.capture_still(
+            mission_name=data.get("mission_name"),
+            exposure_time_seconds=data.get("exposure_time_seconds"),
+        ),
+        201,
+    )
 
 
 @api.get("/missions/active")
@@ -219,6 +233,11 @@ def capture_library():
     return success(services().storage.list_captures())
 
 
+@api.get("/media")
+def media_library():
+    return success(services().storage.list_media())
+
+
 @api.get("/captures/<mission_id>/<filename>/thumbnail")
 def capture_thumbnail(mission_id: str, filename: str):
     image_path = services().storage.capture_path(mission_id, filename)
@@ -248,6 +267,29 @@ def capture_download(mission_id: str, filename: str):
 @api.delete("/captures/<mission_id>/<filename>")
 def capture_delete(mission_id: str, filename: str):
     return success(services().storage.delete_capture(mission_id, filename))
+
+
+@api.get("/videos/<mission_id>/<filename>")
+def video_stream(mission_id: str, filename: str):
+    video_path = services().storage.video_path(mission_id, filename)
+    return send_file(
+        video_path,
+        mimetype="video/mp4",
+        conditional=True,
+        max_age=0,
+    )
+
+
+@api.get("/videos/<mission_id>/<filename>/download")
+def video_download(mission_id: str, filename: str):
+    video_path = services().storage.video_path(mission_id, filename)
+    return send_file(
+        video_path,
+        mimetype="video/mp4",
+        as_attachment=True,
+        download_name=filename,
+        conditional=True,
+    )
 
 
 @api.get("/system/status")

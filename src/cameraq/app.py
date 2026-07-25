@@ -40,6 +40,14 @@ def create_app(
     def library():
         return render_template("library.html")
 
+    @app.get("/settings")
+    def settings():
+        return render_template("settings.html")
+
+    @app.get("/help")
+    def help_page():
+        return render_template("help.html")
+
     @app.errorhandler(CameraQError)
     def handle_cameraq_error(error: CameraQError):
         return {

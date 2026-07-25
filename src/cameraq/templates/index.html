@@ -3,204 +3,311 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#0c1115">
-    <title>cameraQ</title>
+    <meta name="theme-color" content="#071018">
+    <title>Control · cameraQ</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
   </head>
   <body>
     <div class="app-shell">
       <header class="app-header">
-        <a class="brand" href="#preview-panel" aria-label="cameraQ home">camera<span>Q</span></a>
-        <div class="header-status">
+        <a class="brand" href="{{ url_for('index') }}" aria-label="cameraQ control">camera<span>Q</span></a>
+
+        <nav class="primary-nav" aria-label="Primary navigation">
+          <a class="active" href="{{ url_for('index') }}" aria-current="page">Control</a>
+          <a href="{{ url_for('library') }}">Library</a>
+          <a href="{{ url_for('settings') }}">Settings</a>
+          <a href="{{ url_for('help_page') }}">Help</a>
+        </nav>
+
+        <div class="header-status" aria-label="Appliance status">
           <span id="connection-badge" class="status-badge neutral"><span class="status-dot"></span>Connecting</span>
-          <span id="camera-badge" class="status-badge neutral"><span class="status-dot"></span>Camera</span>
-          <span id="mission-badge" class="status-badge neutral"><span class="status-dot"></span>No Mission</span>
-          <span id="power-badge" class="status-badge neutral"><span class="status-dot"></span>Power</span>
-          <span id="version-label" class="version-label">v0.1.0</span>
+          <span id="camera-badge" class="status-badge neutral"><span class="status-dot"></span>Checking</span>
+          <span id="mission-badge" class="status-badge neutral"><span class="status-dot"></span>Idle</span>
+          <span id="power-badge" class="status-badge neutral"><span class="status-dot"></span>Checking</span>
+          <span id="version-label" class="sr-only">v0.1.0</span>
         </div>
       </header>
 
-      <nav class="panel-nav" aria-label="cameraQ panels">
-        <button type="button" data-panel="camera-panel">Camera</button>
-        <button type="button" data-panel="image-panel">Image</button>
-        <button type="button" data-panel="orientation-panel">Orientation</button>
-        <button type="button" data-panel="capture-panel">Capture Settings</button>
-        <button type="button" data-panel="storage-panel">Storage Status</button>
-        <button type="button" data-panel="system-panel">System Status</button>
-        <button type="button" data-panel="log-panel">Log</button>
-        <a href="{{ url_for('library') }}">Capture Library</a>
-      </nav>
-
-      <main class="workspace">
-        <section class="primary-column" aria-label="Camera controls">
-          <div id="preview-panel" class="preview-panel">
+      <main class="control-workspace">
+        <section class="control-primary" aria-label="Camera control">
+          <section id="preview-panel" class="preview-panel" aria-labelledby="preview-heading">
+            <h1 id="preview-heading" class="sr-only">Live camera preview</h1>
             <div class="preview-frame" id="preview-frame">
               <img id="preview-image" alt="Live camera preview">
+              <div id="preview-overlays" class="preview-overlays" aria-hidden="true">
+                <div class="preview-overlay rule-of-thirds-overlay" data-preview-overlay="rule-of-thirds" hidden>
+                  <span class="overlay-line vertical one-third"></span>
+                  <span class="overlay-line vertical two-thirds"></span>
+                  <span class="overlay-line horizontal one-third"></span>
+                  <span class="overlay-line horizontal two-thirds"></span>
+                </div>
+              </div>
               <div id="preview-placeholder" class="preview-placeholder">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M4 7.5h3l1.4-2h7.2l1.4 2h3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9.5a2 2 0 0 1 2-2Z"></path>
+                  <circle cx="12" cy="13" r="4"></circle>
+                </svg>
                 <strong id="preview-message">Preview stopped</strong>
                 <span id="preview-detail">Camera is idle</span>
               </div>
-              <span id="preview-resolution" class="preview-label">1280 × 720</span>
-              <span id="live-indicator" class="live-indicator" hidden><span></span>LIVE</span>
+
+              <div class="preview-meta" aria-label="Preview metadata">
+                <span id="live-indicator" class="preview-chip live-indicator" hidden><span></span>LIVE</span>
+                <span id="preview-resolution" class="preview-chip">—</span>
+                <span id="jpeg-quality-label" class="preview-chip">JPEG Q=—</span>
+              </div>
+
+              <div class="preview-utilities" aria-label="Preview tools">
+                <button
+                  id="rule-of-thirds-toggle"
+                  class="icon-button"
+                  type="button"
+                  data-preview-overlay-toggle="rule-of-thirds"
+                  aria-label="Toggle Rule of Thirds overlay"
+                  aria-pressed="false"
+                  title="Rule of Thirds"
+                >
+                  <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="M4 4v16M12 4v16M20 4v16M4 4h16M4 12h16M4 20h16"></path>
+                  </svg>
+                </button>
+                <button
+                  id="preview-refresh"
+                  class="icon-button"
+                  type="button"
+                  aria-label="Refresh preview stream"
+                  title="Refresh preview stream"
+                  disabled
+                >
+                  <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="M20 6v5h-5"></path>
+                    <path d="M18.1 15a7 7 0 1 1-.8-7.9L20 10"></path>
+                  </svg>
+                </button>
+              </div>
             </div>
+
             <div class="primary-controls" aria-label="Primary capture controls">
-              <button id="preview-toggle" class="button state-inactive" type="button" aria-pressed="false">Start Preview</button>
-              <button id="capture-still" class="button" type="button">Capture Still</button>
+              <button id="preview-toggle" class="button action-button start-action" type="button" aria-pressed="false">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"></path></svg>
+                <span>Start Preview</span>
+              </button>
+              <button id="capture-still" class="button action-button" type="button">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M4 7.5h3l1.4-2h7.2l1.4 2h3a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9.5a2 2 0 0 1 2-2Z"></path>
+                  <circle cx="12" cy="13" r="4"></circle>
+                </svg>
+                <span>Capture Still</span>
+              </button>
               <div class="timelapse-actions">
-                <button id="timelapse-toggle" class="button primary" type="button">Begin Time Lapse</button>
-                <button id="timelapse-stop" class="button danger" type="button" hidden>Stop Time Lapse</button>
+                <button id="timelapse-toggle" class="button action-button primary" type="button">
+                  <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <circle cx="12" cy="13" r="8"></circle>
+                    <path d="M12 9v4l3 2M9 2h6"></path>
+                  </svg>
+                  <span>Begin Timelapse</span>
+                </button>
+                <button id="timelapse-stop" class="button danger" type="button" hidden>Stop Timelapse</button>
               </div>
             </div>
-          </div>
+          </section>
 
-          <div class="settings-grid">
-            <section id="camera-panel" class="instrument-panel">
-              <div class="panel-heading">
-                <h2>Camera</h2>
-                <span id="camera-detected" class="mini-state neutral">Checking</span>
+          <section id="capture-panel" class="appliance-card capture-settings-card state-neutral" aria-labelledby="capture-settings-heading">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Capture</p>
+                <h2 id="capture-settings-heading">Capture Settings</h2>
               </div>
-              <dl class="readout-list">
-                <div><dt>Model</dt><dd id="camera-model">—</dd></div>
-                <div><dt>State</dt><dd id="camera-state">—</dd></div>
-                <div><dt>Mode</dt><dd id="camera-mode">—</dd></div>
-                <div><dt>Resolution</dt><dd id="camera-resolution">—</dd></div>
-                <div><dt>Preview</dt><dd id="camera-preview-state">Stopped</dd></div>
-                <div><dt>Capture path</dt><dd id="capture-strategy">—</dd></div>
-              </dl>
-              <p id="camera-error" class="inline-error" hidden></p>
-            </section>
+              <span id="job-state" class="mini-state neutral">Idle</span>
+            </div>
 
-            <section id="image-panel" class="instrument-panel">
-              <div class="panel-heading"><h2>Image</h2></div>
-              <form id="image-form" class="control-form">
-                <label>Width <input id="image-width" name="width" type="number" min="64" max="8192" required></label>
-                <label>Height <input id="image-height" name="height" type="number" min="64" max="8192" required></label>
-                <label>Format <select id="image-format" name="format"><option value="jpeg">JPEG</option></select></label>
-                <label>JPEG quality <input id="jpeg-quality" name="jpeg_quality" type="number" min="1" max="100" required></label>
-                <button class="button form-action" type="submit">Apply Image Settings</button>
-              </form>
-            </section>
-
-            <section id="orientation-panel" class="instrument-panel">
-              <div class="panel-heading"><h2>Orientation</h2></div>
-              <form id="orientation-form" class="control-form">
-                <label>Rotation
-                  <select id="rotation" name="rotation">
-                    <option value="0">0°</option>
-                    <option value="90">90°</option>
-                    <option value="180">180°</option>
-                    <option value="270">270°</option>
+            <form id="timelapse-form" class="capture-settings-form">
+              <div class="capture-settings-grid">
+                <label>
+                  <span>Exposure Time</span>
+                  <span class="input-with-unit"><input id="exposure-time-seconds" name="exposure_time_seconds" type="number" min="0" max="86400" step="0.1" required><span>s</span></span>
+                </label>
+                <label>
+                  <span>Capture Interval</span>
+                  <span class="input-with-unit"><input id="interval-seconds" name="interval_seconds" type="number" min="0.1" max="86400" step="0.1" required><span>s</span></span>
+                </label>
+                <fieldset class="compact-duration">
+                  <legend>Duration</legend>
+                  <label><span class="sr-only">Hours</span><input id="duration-hours" name="duration_hours" type="number" min="0" step="1" required><small>h</small></label>
+                  <label><span class="sr-only">Minutes</span><input id="duration-minutes" name="duration_minutes" type="number" min="0" max="59" step="1" required><small>m</small></label>
+                </fieldset>
+                <label>
+                  <span>Start</span>
+                  <select id="start-mode" name="start_mode">
+                    <option value="immediate">Now</option>
+                    <option value="scheduled">Scheduled</option>
                   </select>
                 </label>
-                <label class="toggle-row"><span>Horizontal mirror</span><input id="horizontal-mirror" name="horizontal_mirror" type="checkbox"></label>
-                <label class="toggle-row"><span>Vertical mirror</span><input id="vertical-mirror" name="vertical_mirror" type="checkbox"></label>
-                <button class="button form-action" type="submit">Apply Orientation</button>
-              </form>
-            </section>
-          </div>
-        </section>
+                <label id="scheduled-start-label" class="scheduled-start-field" hidden>
+                  <span>Raspberry Pi local date and time</span>
+                  <input id="scheduled-start-at" name="scheduled_start_at" type="datetime-local" step="1">
+                </label>
+                <button class="button save-settings-button" type="submit">Save Settings</button>
+              </div>
 
-        <aside class="status-rail" aria-label="Operational status">
-          <section id="mission-panel" class="instrument-panel compact-panel state-neutral">
-            <div class="panel-heading"><h2>Mission</h2><span id="mission-state" class="mini-state neutral">None</span></div>
-            <div id="mission-active" class="mission-active">No active mission</div>
-            <form id="mission-form" class="inline-form">
-              <label class="sr-only" for="mission-name">Mission name</label>
-              <input id="mission-name" name="name" maxlength="100" placeholder="Mission name" required>
-              <button class="button" type="submit">New Mission</button>
-            </form>
-          </section>
-
-          <section id="capture-panel" class="instrument-panel compact-panel state-neutral">
-            <div class="panel-heading"><h2>Capture Settings</h2><span id="job-state" class="mini-state neutral">Idle</span></div>
-            <form id="timelapse-form" class="control-form two-column">
-              <label>Capture Interval (seconds) <input id="interval-seconds" name="interval_seconds" type="number" min="0.1" max="86400" step="0.1" required></label>
-              <label>Exposure Time (seconds) <input id="exposure-time-seconds" name="exposure_time_seconds" type="number" min="0" max="86400" step="0.1" required></label>
-              <p class="field-help">0 = Auto. Capture Interval must be greater than or equal to Exposure Time.</p>
-              <fieldset class="duration-fields">
-                <legend>Mission Duration</legend>
-                <label>Hours <input id="duration-hours" name="duration_hours" type="number" min="0" step="1" required></label>
-                <label>Minutes <input id="duration-minutes" name="duration_minutes" type="number" min="0" max="59" step="1" required></label>
-              </fieldset>
-              <dl class="mission-estimates" aria-live="polite">
-                <div><dt>Estimated frames</dt><dd id="estimated-frames">—</dd></div>
-                <div><dt>Estimated mission duration</dt><dd id="estimated-capture-duration">—</dd></div>
-                <div><dt>Estimated video duration</dt><dd id="estimated-video-duration">—</dd></div>
-              </dl>
-              <label>Lens focal length
-                <select id="focal-length" name="focal_length">
-                  <option value="6">6 mm</option>
-                  <option value="8">8 mm</option>
-                  <option value="12">12 mm</option>
-                  <option value="16">16 mm</option>
-                  <option value="25">25 mm</option>
-                </select>
-              </label>
-              <p id="exposure-recommendation" class="field-help recommendation"></p>
-              <label>Mission start
-                <select id="start-mode" name="start_mode">
-                  <option value="immediate">Start immediately</option>
-                  <option value="scheduled">Start at specified local date and time</option>
-                </select>
-              </label>
-              <label id="scheduled-start-label" hidden>Scheduled start <input id="scheduled-start-at" name="scheduled_start_at" type="datetime-local" step="1"></label>
+              <div class="capture-settings-footer">
+                <p class="settings-note">
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v6M12 7h.01"></path></svg>
+                  Exposure is shared by stills and timelapses. Zero uses automatic exposure.
+                </p>
+                <dl class="capture-estimates" aria-live="polite">
+                  <div><dt>Frames</dt><dd id="estimated-frames">—</dd></div>
+                  <div><dt>Capture</dt><dd id="estimated-capture-duration">—</dd></div>
+                  <div><dt>Video estimate</dt><dd id="estimated-video-duration">—</dd></div>
+                </dl>
+              </div>
               <p id="timelapse-validation" class="inline-error" hidden></p>
-              <button class="button form-action" type="submit">Save Capture Settings</button>
             </form>
-            <dl class="readout-list job-readout">
-              <div><dt>Progress</dt><dd id="job-progress">0 / 0</dd></div>
-              <div><dt>Elapsed</dt><dd id="job-elapsed">0s</dd></div>
-              <div><dt>Scheduled start</dt><dd id="job-scheduled-start">—</dd></div>
-              <div><dt>Starts in</dt><dd id="job-starts-in">—</dd></div>
-              <div><dt>Appliance clock</dt><dd id="job-local-clock">Raspberry Pi local time</dd></div>
-              <div><dt>Remaining Time</dt><dd id="job-remaining">—</dd></div>
-              <div><dt>Estimated Completion Time (ETA)</dt><dd id="job-eta">—</dd></div>
-              <div><dt>Last frame</dt><dd id="job-last-frame">—</dd></div>
-              <div><dt>Destination</dt><dd id="job-destination">—</dd></div>
-            </dl>
-            <div class="progress-track" aria-label="Time-lapse progress"><span id="job-progress-bar"></span></div>
+
+            <div class="advanced-planning">
+              <label for="focal-length">Focal-length helper</label>
+              <select id="focal-length" name="focal_length">
+                <option value="6">6 mm</option>
+                <option value="8">8 mm</option>
+                <option value="12">12 mm</option>
+                <option value="16">16 mm</option>
+                <option value="25">25 mm</option>
+              </select>
+              <p id="exposure-recommendation"></p>
+            </div>
           </section>
 
-          <section id="storage-panel" class="instrument-panel compact-panel">
-            <div class="panel-heading"><h2>Storage Status</h2><span id="storage-state" class="mini-state neutral">Checking</span></div>
-            <div id="storage-path" class="path-readout">—</div>
-            <div class="progress-track storage-track" aria-label="Storage utilization"><span id="storage-progress"></span></div>
-            <dl class="readout-list inline-readouts">
-              <div><dt>Total</dt><dd id="storage-total">—</dd></div>
-              <div><dt>Used</dt><dd id="storage-used">—</dd></div>
-              <div><dt>Free</dt><dd id="storage-free">—</dd></div>
-              <div><dt>Utilized</dt><dd id="storage-percent">—</dd></div>
-            </dl>
-          </section>
-
-          <section id="system-panel" class="instrument-panel compact-panel">
-            <div class="panel-heading"><h2>System Status</h2><span id="system-state" class="mini-state neutral">Checking</span></div>
-            <dl class="readout-list inline-readouts">
-              <div><dt>Hostname</dt><dd id="system-hostname">—</dd></div>
-              <div><dt>Uptime</dt><dd id="system-uptime">—</dd></div>
-              <div><dt>CPU temperature</dt><dd id="system-temperature">—</dd></div>
-              <div><dt>CPU</dt><dd id="system-cpu">—</dd></div>
-              <div><dt>Memory</dt><dd id="system-memory">—</dd></div>
-              <div><dt>Disk</dt><dd id="system-disk">—</dd></div>
-              <div><dt>Camera service</dt><dd id="system-camera">—</dd></div>
-              <div><dt>Power</dt><dd id="system-power">—</dd></div>
-            </dl>
-          </section>
-
-          <section id="log-panel" class="instrument-panel compact-panel log-panel">
-            <div class="panel-heading">
-              <h2>Log</h2>
+          <section id="log-panel" class="appliance-card log-panel" aria-labelledby="log-heading">
+            <div class="card-heading compact-heading">
+              <div>
+                <p class="eyebrow">Activity</p>
+                <h2 id="log-heading">Recent Log</h2>
+              </div>
               <button id="clear-log" class="text-button" type="button">Clear View</button>
             </div>
             <div id="log-entries" class="log-entries" role="log" aria-live="polite"></div>
           </section>
+        </section>
+
+        <aside class="status-rail" aria-label="Operational status">
+          <section id="mission-panel" class="appliance-card status-card capture-status-card state-neutral" aria-labelledby="capture-status-heading">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Mission</p>
+                <h2 id="capture-status-heading">Capture Status</h2>
+              </div>
+              <span id="mission-state" class="mini-state neutral">Idle</span>
+            </div>
+
+            <div class="capture-state-summary">
+              <div id="capture-status-orb" class="status-orb"><span></span></div>
+              <div>
+                <h3 id="capture-status-title">Idle</h3>
+                <p id="capture-status-copy">Nothing is running. Use the controls to start a capture.</p>
+                <p id="mission-active" class="mission-identifier">No active mission</p>
+              </div>
+            </div>
+
+            <div id="capture-status-details" class="capture-status-details" hidden>
+              <div class="progress-track" aria-label="Timelapse progress"><span id="job-progress-bar"></span></div>
+              <dl class="status-metrics">
+                <div><dt>Frames</dt><dd id="job-progress">0 / 0</dd></div>
+                <div><dt>Elapsed</dt><dd id="job-elapsed">0s</dd></div>
+                <div><dt>Remaining</dt><dd id="job-remaining">—</dd></div>
+                <div><dt>ETA</dt><dd id="job-eta">—</dd></div>
+                <div><dt>Scheduled</dt><dd id="job-scheduled-start">—</dd></div>
+                <div><dt>Starts in</dt><dd id="job-starts-in">—</dd></div>
+                <div><dt>Last frame</dt><dd id="job-last-frame">—</dd></div>
+                <div><dt>Destination</dt><dd id="job-destination">—</dd></div>
+              </dl>
+              <p id="job-local-clock" class="local-clock">Raspberry Pi local time</p>
+            </div>
+          </section>
+
+          <section id="system-panel" class="appliance-card status-card system-status-card" aria-labelledby="system-status-heading">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Appliance</p>
+                <h2 id="system-status-heading">System Status</h2>
+              </div>
+              <span id="system-state" class="mini-state neutral">Checking</span>
+            </div>
+
+            <div id="storage-panel" class="health-row">
+              <div class="health-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 6h16l1 5H3l1-5ZM3 11v7h18v-7M7 15h.01"></path></svg>
+              </div>
+              <div class="health-content">
+                <div class="health-line">
+                  <span>Storage</span>
+                  <strong id="storage-summary">Checking…</strong>
+                </div>
+                <div id="storage-progress-track" class="progress-track storage-track"><span id="storage-progress"></span></div>
+                <span id="storage-state" class="sr-only">Checking</span>
+                <span id="storage-path" class="sr-only">—</span>
+                <span id="storage-total" class="sr-only">—</span>
+                <span id="storage-used" class="sr-only">—</span>
+                <span id="storage-free" class="sr-only">—</span>
+                <span id="storage-percent" class="sr-only">—</span>
+              </div>
+            </div>
+
+            <div class="health-row">
+              <div class="health-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M9 14.8V5a3 3 0 0 1 6 0v9.8a5 5 0 1 1-6 0Z"></path><path d="M12 8v8"></path></svg>
+              </div>
+              <div class="health-content">
+                <div class="health-line"><span>CPU temperature</span><strong id="system-temperature">—</strong></div>
+                <div class="progress-track temperature-track"><span id="temperature-progress"></span></div>
+              </div>
+            </div>
+
+            <div class="health-row">
+              <div class="health-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"></rect><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"></path></svg>
+              </div>
+              <div class="health-content">
+                <div class="health-line"><span>CPU load</span><strong id="system-cpu">—</strong></div>
+                <div class="progress-track"><span id="cpu-progress"></span></div>
+              </div>
+            </div>
+
+            <div class="health-row">
+              <div class="health-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M8 3v6M16 3v6M5 9h14v3a7 7 0 0 1-14 0V9ZM12 19v3"></path></svg>
+              </div>
+              <div class="health-content">
+                <div class="health-line"><span>Power integrity</span><strong id="system-power">—</strong></div>
+                <p id="power-detail" class="health-detail">Checking throttling and undervoltage status.</p>
+              </div>
+            </div>
+
+            <span id="system-hostname" class="sr-only">—</span>
+            <span id="system-uptime" class="sr-only">—</span>
+            <span id="system-memory" class="sr-only">—</span>
+            <span id="system-disk" class="sr-only">—</span>
+            <span id="system-camera" class="sr-only">—</span>
+            <span id="footer-hostname" class="sr-only">Hostname: —</span>
+            <span id="footer-load" class="sr-only">CPU: — RAM: —</span>
+          </section>
+
+          <section class="appliance-card settings-promo">
+            <div class="settings-promo-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"></path>
+              </svg>
+            </div>
+            <div>
+              <p class="eyebrow">Configuration</p>
+              <h2>Settings</h2>
+              <p>Image, orientation, camera, storage, and appliance diagnostics.</p>
+              <a class="inline-link" href="{{ url_for('settings') }}">Open Settings <span aria-hidden="true">→</span></a>
+            </div>
+          </section>
         </aside>
       </main>
-
-      <footer class="app-footer">
-        <span>cameraQ</span><span id="footer-hostname">Hostname: —</span><span id="footer-load">CPU: — &nbsp; RAM: —</span>
-      </footer>
     </div>
     <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
   </body>

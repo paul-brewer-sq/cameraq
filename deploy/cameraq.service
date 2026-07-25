@@ -1,0 +1,25 @@
+[Unit]
+Description=cameraQ imaging appliance
+Documentation=file://@CAMERAQ_ROOT@/docs/service-mode.md
+After=local-fs.target network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@CAMERAQ_USER@
+Group=@CAMERAQ_GROUP@
+WorkingDirectory=@CAMERAQ_ROOT@
+ExecStart=@CAMERAQ_ROOT@/run-cameraq.sh --host 0.0.0.0 --port 8080
+Environment=PYTHONUNBUFFERED=1
+Environment=CAMERAQ_CONSOLE_LOG_LEVEL=INFO
+Restart=always
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cameraq
+
+[Install]
+WantedBy=multi-user.target

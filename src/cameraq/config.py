@@ -45,6 +45,43 @@ MAX_TIMELAPSE_FRAMES = 1_000_000
 DEFAULT_OUTPUT_FRAME_RATE = 10
 
 
+def validate_exposure_time_seconds(value: Any) -> float:
+    """Validate the exposure shared by still and time-lapse capture."""
+    result = _number(
+        value,
+        "exposure_time_seconds",
+        -(1 << 60),
+        86400,
+    )
+    if result < 0:
+        raise ConfigurationError("Exposure Time must be zero or greater.")
+    return result
+
+
+def validate_capture_interval_seconds(value: Any) -> float:
+    """Validate a capture interval independently of any exposure setting."""
+    result = _number(
+        value,
+        "timelapse.interval_seconds",
+        -(1 << 60),
+        86400,
+    )
+    if result <= 0:
+        raise ConfigurationError("Capture Interval must be greater than zero.")
+    return result
+
+
+def validate_timelapse_timing(
+    interval_seconds: float,
+    exposure_time_seconds: float,
+) -> None:
+    """Validate the relationship required only when starting a time-lapse."""
+    if interval_seconds < exposure_time_seconds:
+        raise ConfigurationError(
+            "Timelapse Capture Interval must be greater than or equal to Exposure Time."
+        )
+
+
 def mission_duration_seconds(hours: Any, minutes: Any) -> int:
     """Validate UI duration components and return the requested capture window."""
     if isinstance(hours, bool) or not isinstance(hours, int) or hours < 0:
@@ -165,26 +202,12 @@ class TimelapseConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TimelapseConfig:
-        interval_seconds = _number(
-            data.get("interval_seconds", 60),
-            "timelapse.interval_seconds",
-            -(1 << 60),
-            86400,
+        interval_seconds = validate_capture_interval_seconds(
+            data.get("interval_seconds", 60)
         )
-        if interval_seconds <= 0:
-            raise ConfigurationError("Capture Interval must be greater than zero.")
-        exposure_time_seconds = _number(
-            data.get("exposure_time_seconds", 0),
-            "timelapse.exposure_time_seconds",
-            -(1 << 60),
-            86400,
+        exposure_time_seconds = validate_exposure_time_seconds(
+            data.get("exposure_time_seconds", 0)
         )
-        if exposure_time_seconds < 0:
-            raise ConfigurationError("Exposure Time must be zero or greater.")
-        if interval_seconds < exposure_time_seconds:
-            raise ConfigurationError(
-                "Capture Interval must be greater than or equal to Exposure Time."
-            )
         if "duration_seconds" in data:
             duration_seconds = _number(
                 data["duration_seconds"], "timelapse.duration_seconds", 0, 1 << 60

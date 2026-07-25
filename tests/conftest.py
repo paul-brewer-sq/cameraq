@@ -2,10 +2,44 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from cameraq.config import ConfigService
+
+
+class SuccessfulFFmpegProcess:
+    """Small subprocess stand-in used by tests; no real encode is performed."""
+
+    calls: list[tuple[list[str], Path]] = []
+
+    def __init__(self, arguments: list[str], *, cwd: Path, **_kwargs: Any) -> None:
+        self.arguments = arguments
+        self.cwd = Path(cwd)
+        self.returncode: int | None = None
+        self.signals: list[int] = []
+        self.terminated = False
+        type(self).calls.append((list(arguments), self.cwd))
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def send_signal(self, selected: int) -> None:
+        self.signals.append(selected)
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -15
+
+    def communicate(self) -> tuple[str, str]:
+        if not self.terminated:
+            output_path = self.cwd / self.arguments[-1]
+            output_path.write_bytes(
+                b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x08moovpreview"
+            )
+            self.returncode = 0
+        return "", ""
 
 
 @pytest.fixture

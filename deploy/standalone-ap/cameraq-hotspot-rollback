@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+AP_CONNECTION="cameraQ-Hotspot"
+FALLBACK_CONNECTION=${1:-SpatialQ}
+
+logger -t cameraq-hotspot "Rolling back $AP_CONNECTION to $FALLBACK_CONNECTION"
+
+nmcli connection modify "$AP_CONNECTION" connection.autoconnect no
+nmcli connection down "$AP_CONNECTION" >/dev/null 2>&1 || true
+systemctl stop cameraq-dhcp.service || true
+
+if nmcli -t -f NAME connection show | grep -Fqx "$FALLBACK_CONNECTION"; then
+    nmcli connection up "$FALLBACK_CONNECTION" ifname wlan0
+else
+    logger -t cameraq-hotspot "Fallback profile does not exist: $FALLBACK_CONNECTION"
+    exit 1
+fi
+

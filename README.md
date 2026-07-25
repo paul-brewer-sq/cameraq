@@ -5,11 +5,13 @@ cameraQ is an open-source Raspberry Pi imaging appliance for field photography, 
 cameraQ v0.1 provides:
 
 - Browser-based MJPEG preview with a backend-driven stateful control
-- JPEG still capture
+- Optional browser-only Rule of Thirds preview overlay
+- JPEG still capture with automatic or manual exposure from the shared Exposure Time setting
 - Nonblocking, interruptible time-lapse capture with duration-based planning, manual exposure, scheduled local-time start, countdown, remaining time, and ETA
+- Automatic asynchronous 1080p H.264 preview-video generation after a successful time-lapse
 - Image and orientation settings shared by preview and saved media
 - One timestamped mission per still capture or time-lapse run
-- Browser Capture Library for downloading or deleting original still JPEGs
+- Browser Media Library for viewing/downloading still JPEGs and playing/downloading timelapse preview MP4s
 - Storage, Raspberry Pi system, power, and throttling status
 - Persistent application logs and a bounded browser log view
 - Explicit mock-camera mode for development without hardware
@@ -27,12 +29,43 @@ Prefer Raspberry Pi OS/Debian packages so Picamera2 and its native libcamera bin
 ```bash
 sudo apt update
 sudo apt install python3-flask python3-picamera2 python3-pil \
-  python3-psutil python3-simplejpeg python3-pytest
+  python3-psutil python3-simplejpeg python3-pytest ffmpeg
 ```
 
 The repository can run directly without installing the `cameraq` package.
 
-## Run
+## Install as a Service
+
+Service mode is recommended for unattended operation. Stop any cameraQ process launched
+from a terminal, then run this command from the repository root as your normal user:
+
+```bash
+./scripts/install-service.sh
+```
+
+The installer requests `sudo` when needed, installs a unit for the current checkout and
+user, enables cameraQ at boot, and starts it immediately. The process is owned by systemd,
+so it remains running after terminal and SSH sessions close and is automatically
+restarted after an unexpected exit.
+
+Common service commands are:
+
+```bash
+sudo systemctl enable --now cameraq.service
+sudo systemctl start cameraq.service
+sudo systemctl stop cameraq.service
+sudo systemctl restart cameraq.service
+sudo systemctl status cameraq.service
+sudo journalctl -u cameraq.service -b
+sudo journalctl -u cameraq.service -f
+```
+
+Existing persistent and browser logging continues unchanged. Service stdout/stderr and
+cameraQ INFO events are additionally available in the system journal. See
+[Service Mode](docs/service-mode.md) for installation options, operating details,
+updates, troubleshooting, and removal.
+
+## Run Interactively
 
 Real camera mode is the default:
 
@@ -54,7 +87,9 @@ PYTHONPATH=src python3 -m cameraq
 
 Open `http://cameraq.local:8080/` or `http://<raspberry-pi-address>:8080/`. Options include `--host`, `--port`, `--config`, and `--mock`.
 
-The Flask development reloader is always disabled. Run only one cameraQ process because the process owns the single camera instance.
+Interactive mode is intended for development and diagnostics. The Flask development
+reloader is always disabled. Run only one cameraQ process because the process owns the
+single camera instance and port; do not use interactive and service modes concurrently.
 
 Routine HTTP access records, normal application events, and low-level camera startup
 diagnostics are intentionally quiet in the terminal. Warnings and failures that may need
@@ -85,7 +120,8 @@ data/missions/2026-07-14_130952_full-resolution/
 ├── mission.json
 ├── images/
 │   ├── frame_000001.jpg
-│   └── frame_000002.jpg
+│   ├── frame_000002.jpg
+│   └── preview_1080p.mp4
 └── logs/
 ```
 
@@ -98,11 +134,12 @@ failed missions are retained as immutable capture records and are never reused f
 media. Mission metadata records the mission type, start/end timestamps, terminal status,
 frame count, settings, storage path, and errors.
 
-Mission metadata uses schema version 3 and records the mission name and type, explicit
+Mission metadata uses schema version 4 and records the mission name and type, explicit
 status, creation/scheduled/actual start/end/cancellation times, requested duration in
 seconds and hours/minutes, capture span, interval, exposure, calculated requested and
 actual frame counts, final mission state, resolution, camera and orientation settings,
-storage path, and errors. Fields that do not apply are `null`. Schema-v2 field names such as
+storage path, frame-capture completion, preview-video processing state/path/timestamps,
+and capture or encoding errors. Fields that do not apply are `null`. Schema-v2 field names such as
 `requested_frame_count`, `frame_count`, `frames_captured`, `started_at`, and `ended_at`
 remain available.
 
@@ -111,9 +148,16 @@ remain available.
 The primary Capture Settings inputs are Capture Interval in seconds, Exposure Time in
 seconds, and Mission Duration as whole hours and minutes. `0` exposure keeps automatic
 exposure; a positive value applies manual exposure for the time-lapse and automatic
-exposure is restored afterward. Capture Interval must be greater than zero and greater
-than or equal to Exposure Time. Mission Duration must be greater than zero, with minutes
-between 0 and 59.
+exposure is restored afterward. For time-lapse, Capture Interval must be greater than
+zero and greater than or equal to Exposure Time. Mission Duration must be greater than
+zero, with minutes between 0 and 59. The interval/exposure relationship is checked when a
+time-lapse begins; settings can still be saved with a longer exposure for use by Capture Still.
+
+Capture Still also uses the displayed Exposure Time. Zero retains the existing automatic-exposure
+path. A positive value temporarily applies manual exposure for that still; cameraQ restores
+automatic exposure immediately afterward so an active preview returns to normal. The Rule of
+Thirds aid is a CSS/browser overlay over the displayed preview and is never written into preview
+JPEG data, stills, or time-lapse frames.
 
 Frame count is derived by the backend:
 
@@ -126,7 +170,17 @@ The floor rule prevents the final scheduled frame from falling after the request
 window. For example, 40 minutes at 20 seconds produces 120 frames; the last frame is
 scheduled at 39 minutes 40 seconds. The UI updates the calculated count and requested
 mission duration live. It also estimates rendered duration using the configured planning
-rate (10 fps by default); cameraQ does not render a video in v0.1.
+rate (10 fps by default). This planning value is retained for compatibility; the
+automatic review MP4 uses a fixed 30 fps.
+
+After the final requested frame is saved, cameraQ marks frame capture complete and
+transitions the mission to `generating_preview`. One background worker runs ffmpeg with
+the mission's `images/` directory as its working directory and creates
+`images/preview_1080p.mp4`. Source JPEGs are never modified, moved, or deleted. The
+preview is fixed at 1920 × 1080, H.264/yuv420p, with the full source frame scaled and
+padded rather than cropped. It is a convenient review/download product, not a
+production master; 4K or native-resolution work belongs on a more powerful external
+system.
 
 A time-lapse can begin immediately or at a future Raspberry Pi local date and time.
 Scheduled missions are written to `mission.json` before the API returns. The backend
@@ -171,14 +225,20 @@ Picamera2 through `Picamera2.options["quality"]`, and passed to Pillow for the s
 orientation and mock-camera save paths. Preview JPEGs use separate lower quality values
 because they are transient stream frames, not saved captures.
 
-## Capture Library
+## Media Library
 
-Open **Capture Library** from the control-page navigation or visit `/library`. Completed
-still-capture JPEGs are listed newest first with a thumbnail, filename, capture time,
-resolution, and size. **Download Original** returns the stored JPEG unchanged. **Delete**
+Open **Media Library** from the control-page navigation or visit `/library`. Completed
+still-capture JPEGs and generated timelapse preview MP4s are listed newest first. Every
+card has a visible **Still** or **Video** badge. Still cards retain their thumbnail,
+capture timestamp, exposure, resolution, size, original download, and confirmed-delete
+behavior. Video cards show their creation time, 1920 × 1080 resolution, size, a
+non-preloading HTML5 player, and a preview download action.
+Filenames remain internal rather than occupying card space.
+**Download Original** returns the stored JPEG unchanged. **Delete**
 requires browser confirmation and removes only that original still image; cameraQ does
-not provide image editing, annotation, zoom, or a custom viewer. Time-lapse frames remain
-organized in their mission folders and are not listed in this still-capture library.
+not provide image editing, annotation, zoom, or a custom still viewer. Individual
+time-lapse JPEG frames remain organized in their mission folders and are not mixed into
+the Library.
 
 ## Camera Behavior
 
@@ -193,13 +253,19 @@ Real-backend initialization failures remain visible as `camera_state=unavailable
 - Scheduled time-lapse state is persisted and restored after browser or application restart. If its start time passed while cameraQ was offline, it starts when the application returns.
 - The countdown uses backend clock calibration but can still be briefly affected by network latency; the backend remains authoritative and `Starting…` may appear while scheduler state catches up.
 - Mission duration accepts whole minutes in the UI. Sub-minute duration remains accepted only through legacy/internal duration or frame-count compatibility paths.
-- Rendered video duration is an estimate at the configured planning frame rate; v0.1 does not create an MP4 or other video file.
+- Rendered-duration planning remains based on the configured legacy planning rate; the automatic preview encoder always uses 30 fps.
 - An already-running time-lapse is not resumable after application restart or power loss; startup marks an interrupted running mission failed. Completed frames remain on disk.
+- Preview encoding is not retried after restart. An interrupted encode is recorded as a
+  preview failure while frame capture remains successful; a valid already-finished MP4
+  is accepted without being overwritten.
 - Only one cameraQ process is supported. Filesystem persistence prevents duplicate starts among browser clients connected to that process, but is not a distributed multi-process lock.
 - Long exposure availability and accuracy remain subject to the camera sensor and libcamera control limits. Unsupported values fail the mission with a logged camera error.
 - The interface has no authentication and should be exposed only on a trusted local network.
 - The included Flask server is sufficient for the v0.1 local appliance workflow, but it is not a hardened internet-facing server.
 - Only one time-lapse or serialized capture operation can run at a time.
+- Only one ffmpeg process runs at a time. If a still or new time-lapse starts while
+  ffmpeg is active, encoding is suspended and resumed after camera work; queued preview
+  jobs remain serialized.
 - Full-resolution preview/capture load can trigger Raspberry Pi thermal limits without adequate cooling. cameraQ reports this condition but does not control enclosure cooling.
 - Other applications, including camera sessions left open in Thonny, can prevent cameraQ from acquiring the camera.
 

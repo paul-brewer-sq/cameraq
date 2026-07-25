@@ -149,3 +149,16 @@ Each interactive server was stopped with `Ctrl+C`; the final device-release chec
   actions, and shared muted-red action variables.
 - Physical Raspberry Pi validation of the refined countdown/action flow and muted-red
   contrast remains pending. The backend camera cadence is unchanged.
+
+## 2026-07-25 1080p preview-video sprint validation
+
+- The 127-test automated suite passed with ffmpeg subprocesses mocked. Coverage includes
+  the exact 1080p H.264/yuv420p scale/pad/fast-start command, success and failure
+  metadata, missing ffmpeg, valid-output reuse, interrupted processing, serialization,
+  capture-priority pause/resume, typed Library listing, MP4 range/download responses,
+  and traversal rejection.
+- No automated test performs a real encode. Raspberry Pi validation should confirm
+  ffmpeg runtime availability, elapsed time, thermal/power behavior, browser playback,
+  and pause/resume behavior during a subsequent real capture.
+- The production encoder remains deliberately limited to 1920 × 1080. Native/4K
+  production mastering is deferred to an external system.

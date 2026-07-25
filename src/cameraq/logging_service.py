@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import deque
 from datetime import datetime
@@ -10,6 +11,15 @@ from typing import Any
 
 
 TERMINAL_LEVEL = logging.WARNING
+CONSOLE_LOG_LEVEL_ENV = "CAMERAQ_CONSOLE_LOG_LEVEL"
+
+
+def _console_log_level() -> int:
+    configured = os.environ.get(CONSOLE_LOG_LEVEL_ENV, "").strip().upper()
+    if not configured:
+        return TERMINAL_LEVEL
+    level = logging.getLevelNamesMapping().get(configured)
+    return level if isinstance(level, int) else TERMINAL_LEVEL
 
 
 def configure_terminal_logging() -> logging.Logger:
@@ -19,10 +29,17 @@ def configure_terminal_logging() -> logging.Logger:
     logger = logging.getLogger("cameraq")
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    if not any(getattr(handler, "cameraq_terminal", False) for handler in logger.handlers):
+    terminal_handler = next(
+        (
+            handler
+            for handler in logger.handlers
+            if getattr(handler, "cameraq_terminal", False)
+        ),
+        None,
+    )
+    if terminal_handler is None:
         handler = logging.StreamHandler()
         handler.cameraq_terminal = True
-        handler.setLevel(TERMINAL_LEVEL)
         handler.setFormatter(
             logging.Formatter(
                 "%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -30,6 +47,8 @@ def configure_terminal_logging() -> logging.Logger:
             )
         )
         logger.addHandler(handler)
+        terminal_handler = handler
+    terminal_handler.setLevel(_console_log_level())
     return logger
 
 

@@ -50,6 +50,23 @@ def test_persistent_and_browser_logs_keep_routine_events_off_terminal(
     service.shutdown()
 
 
+def test_service_console_level_exposes_info_without_changing_other_logs(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setenv("CAMERAQ_CONSOLE_LOG_LEVEL", "INFO")
+    log_path = tmp_path / "logs" / "cameraq.log"
+    service = LoggingService(log_path)
+    logger = service.get_logger("service-test")
+
+    logger.info("Journal-visible service event.")
+    service.file_handler.flush()
+
+    assert "Journal-visible service event." in capsys.readouterr().err
+    assert "Journal-visible service event." in log_path.read_text(encoding="utf-8")
+    assert service.recent()[-1]["message"] == "Journal-visible service event."
+    service.shutdown()
+
+
 def test_significant_failures_preserve_stack_traces(tmp_path, capsys) -> None:
     log_path = tmp_path / "logs" / "cameraq.log"
     service = LoggingService(log_path)

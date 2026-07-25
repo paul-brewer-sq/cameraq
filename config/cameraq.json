@@ -14,16 +14,16 @@
     "vertical_mirror": false
   },
   "timelapse": {
-    "interval_seconds": 15.0,
-    "duration_seconds": 25200.0,
-    "duration_hours": 7,
-    "duration_minutes": 0,
-    "exposure_time_seconds": 10.0,
+    "interval_seconds": 1.0,
+    "duration_seconds": 60.0,
+    "duration_hours": 0,
+    "duration_minutes": 1,
+    "exposure_time_seconds": 0.0,
     "output_frame_rate": 10,
-    "calculated_frame_count": 1680,
-    "capture_span_seconds": 25185.0,
-    "estimated_video_duration_seconds": 168.0,
-    "frame_count": 1680
+    "calculated_frame_count": 60,
+    "capture_span_seconds": 59.0,
+    "estimated_video_duration_seconds": 6.0,
+    "frame_count": 60
   },
   "preview": {
     "width": 1280,

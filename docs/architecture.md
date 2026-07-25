@@ -17,7 +17,7 @@ The architecture should remain simple enough to understand while preventing the 
 - JSON configuration
 - Local filesystem storage
 - Python standard logging
-- Optional FFmpeg in later releases
+- FFmpeg runtime for lightweight timelapse preview generation
 
 ## 3. Proposed package structure
 
@@ -124,10 +124,17 @@ The Capture Service shall:
 - Log capture events
 - Write mission metadata
 - Persist optional scheduled starts and start them from a backend scheduler
+- Queue a 1080p preview encode after successful time-lapse frame capture
 
 Long-running jobs shall not block Flask request threads.
 
 A simple worker thread with proper locking and stop signaling is acceptable in v0.1.
+
+Preview encoding uses a separate single-consumer daemon worker. It invokes ffmpeg with a
+safe argument list and captures diagnostic output without emitting progress lines to the
+browser log. At most one ffmpeg process runs. The encoder never owns the camera lock; a
+new still or time-lapse suspends an active encode and resumes it after camera work so
+capture remains the resource priority.
 
 ### 4.4 Storage service
 
@@ -142,6 +149,8 @@ The Storage Service shall:
 - Report active storage path
 - Restore persisted scheduled mission metadata at startup
 - List, resolve, and delete original still JPEGs for the Capture Library
+- List and safely resolve generated timelapse preview MP4s for inline playback/download
+- Atomically update a specific historical mission after another mission becomes active
 
 ### 4.5 System service
 
@@ -208,13 +217,16 @@ not_started
 scheduled
 running
 stopping
+generating_preview
 completed
 cancelled
 failed
 ```
 
-`not_started` is the v0.1 API's idle value. Scheduled and running are mutually exclusive
-active states. The British spelling `cancelled` is retained for API compatibility.
+`not_started` is the API's idle value. Scheduled and running are mutually exclusive
+capture states. `generating_preview` means all requested frames are safely stored and
+camera capture is no longer active. The British spelling `cancelled` is retained for API
+compatibility.
 
 State shall be returned through the API and rendered by the frontend.
 
@@ -281,6 +293,14 @@ Suggested mission metadata fields:
   "capture_settings": {},
   "frames_captured": 0,
   "final_mission_state": null,
+  "frame_capture_completed": false,
+  "frame_capture_completed_at": null,
+  "preview_video_state": "awaiting_capture",
+  "preview_video_filename": "preview_1080p.mp4",
+  "preview_video_path": "images/preview_1080p.mp4",
+  "preview_video_encoding_started_at": null,
+  "preview_video_encoding_completed_at": null,
+  "preview_video_error": null,
   "storage_path": "",
   "errors": []
 }
@@ -383,9 +403,9 @@ the persisted mission. Running captures are not resumable because camera pipelin
 monotonic deadline state cannot be reconstructed; startup marks an interrupted running
 mission `failed` while retaining its frames.
 
-Schema version 3 retains schema-v2 timing and frame-count field names and adds requested
-duration hours/minutes, an explicit calculated requested frame count, output planning
-rate, and final mission state. This is an additive compatibility change. New Mission
+Schema version 4 retains schema-v2/v3 timing and frame-count field names and adds
+frame-capture completion plus preview-video state, path, timestamps, and errors. This is
+an additive compatibility change. New Mission
 creation is the backend-authoritative terminal-to-idle transition for the time-lapse UI.
 
 Frontend actions are rendered from polled backend state. Scheduled and running states
@@ -403,10 +423,20 @@ Saved captures share `image.jpeg_quality`. The shipped value is `100`; Picamera2
 it through its quality option, while Pillow receives it in software-orientation and mock
 save calls. Lower preview-stream quality remains independent of capture quality.
 
-The Capture Library is a read/list/delete view over existing still mission folders, not a
-second media store. It generates thumbnails in memory, streams original JPEG paths for
-download, and validates mission and filename path components before access. Deletion
-updates the original mission's frame counters atomically. Time-lapse frames are excluded.
+The Media Library is a read/list/delete view over existing mission folders, not a second
+media store. It generates still thumbnails in memory, streams original JPEGs, exposes
+only metadata-declared completed preview MP4s, and validates mission and filename path
+components before access. Deletion updates the original still mission's frame counters
+atomically. Individual time-lapse frames remain excluded.
+
+After the final requested JPEG commits, the mission moves from `running` to
+`generating_preview` and the capture worker releases camera resources. The preview worker
+runs fixed 30 fps H.264/yuv420p 1920 × 1080 scaling/padding and writes
+`images/preview_1080p.mp4`; originals are untouched. Success moves the mission to
+`completed`. Failure also ends at `completed` because capture succeeded, while
+`preview_video_state=failed` and `preview_video_error` preserve the post-processing
+failure. Startup never requeues interrupted work. It accepts an already valid fast-start
+MP4 or records the interrupted preview as failed.
 
 Mission storage maintains one process-local current mission pointer, but capture actions
 never reuse it. Terminal mission folders are historical records, and the storage layer

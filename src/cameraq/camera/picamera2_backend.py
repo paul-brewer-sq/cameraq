@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import io
+import logging
 import os
 import time
 from pathlib import Path
@@ -12,6 +14,14 @@ from cameraq.config import AppConfig
 
 from .base import FrameOutput
 from .orientation import apply_pillow_orientation, transform_flags
+
+
+LOGGER = logging.getLogger(__name__)
+PIPELINE_RECOVERY_DELAY_SECONDS = 1.0
+EXPOSURE_SETTLE_MINIMUM_SECONDS = 3.0
+EXPOSURE_SETTLE_FRAME_MULTIPLIER = 4.0
+EXPOSURE_TOLERANCE_RATIO = 0.02
+EXPOSURE_TOLERANCE_MINIMUM_MICROSECONDS = 1_000
 
 
 class OrientedPreviewOutput(io.BufferedIOBase):
@@ -45,13 +55,17 @@ class Picamera2Backend:
         self._software_orientation = False
         self._config: AppConfig | None = None
         self._info: dict[str, Any] = {}
+        self._exposure_time_seconds = 0.0
 
     def initialize(self, config: AppConfig) -> None:
         os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")
+        self._camera = self._new_camera()
+        self.configure(config)
+
+    def _new_camera(self) -> Any:
         from picamera2 import Picamera2
 
-        self._camera = Picamera2()
-        self.configure(config)
+        return Picamera2()
 
     def configure(self, config: AppConfig) -> None:
         if self._camera is None:
@@ -113,6 +127,19 @@ class Picamera2Backend:
             raise RuntimeError("Picamera2 has not been initialized.")
         if self._preview_active:
             return
+        try:
+            self._start_preview_once(output)
+        except Exception as exc:
+            if not self._is_pipeline_broken_pipe(exc):
+                raise
+            LOGGER.warning(
+                "Camera pipeline returned EPIPE while starting preview; "
+                "recreating Picamera2 and retrying once."
+            )
+            self._recreate_camera()
+            self._start_preview_once(output)
+
+    def _start_preview_once(self, output: FrameOutput) -> None:
         from picamera2.encoders import MJPEGEncoder
         from picamera2.outputs import FileOutput
 
@@ -120,15 +147,20 @@ class Picamera2Backend:
         self._preview_output = (
             OrientedPreviewOutput(output, self._config) if self._software_orientation else output
         )
-        self._camera.start_encoder(self._encoder, FileOutput(self._preview_output), name="lores")
         try:
+            self._camera.start_encoder(
+                self._encoder, FileOutput(self._preview_output), name="lores"
+            )
             if not self._started:
                 self._camera.start()
                 self._started = True
             self._preview_active = True
         except Exception:
-            self._camera.stop_encoder(self._encoder)
+            with contextlib.suppress(Exception):
+                self._camera.stop_encoder(self._encoder)
             self._encoder = None
+            self._preview_output = None
+            self._preview_active = False
             raise
 
     def stop_preview(self) -> None:
@@ -143,12 +175,27 @@ class Picamera2Backend:
     def capture_file(self, path: Path) -> None:
         if self._camera is None:
             raise RuntimeError("Picamera2 has not been initialized.")
+        try:
+            self._capture_file_once(path)
+        except Exception as exc:
+            if not self._is_pipeline_broken_pipe(exc):
+                raise
+            LOGGER.warning(
+                "Camera pipeline returned EPIPE while starting image capture; "
+                "recreating Picamera2 and retrying once."
+            )
+            self._recreate_camera()
+            self._capture_file_once(path)
+
+    def _capture_file_once(self, path: Path) -> None:
         started_for_capture = not self._started
         if started_for_capture:
             self._camera.start()
             self._started = True
             time.sleep(0.75)
         try:
+            if self._exposure_time_seconds > 0:
+                self._wait_for_manual_exposure()
             if self._software_orientation:
                 image = self._camera.capture_image(name="main")
                 image = apply_pillow_orientation(image, self._config.orientation)
@@ -162,6 +209,10 @@ class Picamera2Backend:
     def set_exposure(self, exposure_time_seconds: float) -> None:
         if self._camera is None or self._config is None:
             raise RuntimeError("Picamera2 has not been initialized.")
+        self._apply_exposure_controls(exposure_time_seconds)
+        self._exposure_time_seconds = float(exposure_time_seconds)
+
+    def _apply_exposure_controls(self, exposure_time_seconds: float) -> None:
         if exposure_time_seconds > 0:
             exposure_microseconds = max(1, round(exposure_time_seconds * 1_000_000))
             self._camera.set_controls(
@@ -180,6 +231,63 @@ class Picamera2Backend:
                 }
             )
 
+    def _wait_for_manual_exposure(self) -> None:
+        """Discard queued frames until sensor metadata reflects the requested exposure."""
+        target_microseconds = round(self._exposure_time_seconds * 1_000_000)
+        tolerance = max(
+            EXPOSURE_TOLERANCE_MINIMUM_MICROSECONDS,
+            round(target_microseconds * EXPOSURE_TOLERANCE_RATIO),
+        )
+        timeout_seconds = max(
+            EXPOSURE_SETTLE_MINIMUM_SECONDS,
+            self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
+        )
+        deadline = time.monotonic() + timeout_seconds
+        observed: Any = None
+
+        while time.monotonic() < deadline:
+            metadata = self._camera.capture_metadata()
+            observed = metadata.get("ExposureTime")
+            if isinstance(observed, (int, float)) and abs(observed - target_microseconds) <= tolerance:
+                return
+
+        raise RuntimeError(
+            "Camera did not apply the requested manual exposure before capture "
+            f"(requested {target_microseconds} us, last observed {observed!r} us)."
+        )
+
+    @staticmethod
+    def _is_pipeline_broken_pipe(exc: Exception) -> bool:
+        return isinstance(exc, RuntimeError) and "broken pipe" in str(exc).casefold()
+
+    def _recreate_camera(self) -> None:
+        if self._config is None:
+            raise RuntimeError("Picamera2 has not been configured.")
+
+        config = self._config
+        exposure_time_seconds = self._exposure_time_seconds
+        previous_camera = self._camera
+        self._camera = None
+        self._started = False
+        self._preview_active = False
+        self._encoder = None
+        self._preview_output = None
+        if previous_camera is not None:
+            with contextlib.suppress(Exception):
+                previous_camera.close()
+
+        time.sleep(PIPELINE_RECOVERY_DELAY_SECONDS)
+        self._camera = self._new_camera()
+        try:
+            self.configure(config)
+            if exposure_time_seconds > 0:
+                self._apply_exposure_controls(exposure_time_seconds)
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._camera.close()
+            self._camera = None
+            raise
+
     def _stop_camera(self) -> None:
         if self._camera is not None and self._started:
             self._camera.stop()
@@ -194,3 +302,4 @@ class Picamera2Backend:
         finally:
             self._camera.close()
             self._camera = None
+            self._exposure_time_seconds = 0.0

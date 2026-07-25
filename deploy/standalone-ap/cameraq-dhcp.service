@@ -1,0 +1,13 @@
+[Unit]
+Description=cameraQ hotspot DHCP server
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/cameraq/dnsmasq-hotspot.conf --pid-file=
+Restart=on-failure
+RestartSec=2s
+
+# This unit is intentionally not enabled directly. NetworkManager's dispatcher
+# starts it only while the cameraQ-Hotspot connection is active on wlan0.

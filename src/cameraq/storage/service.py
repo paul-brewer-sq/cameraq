@@ -20,6 +20,8 @@ from cameraq.errors import CameraQError
 
 class StorageService:
     CAPTURE_STATUSES = {"active", "scheduled", "running"}
+    RESTORABLE_STATUSES = CAPTURE_STATUSES | {"generating_preview"}
+    PREVIEW_VIDEO_FILENAME = "preview_1080p.mp4"
 
     def __init__(self, config: ConfigService, logger: Any) -> None:
         self._config = config
@@ -49,7 +51,7 @@ class StorageService:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 if not isinstance(metadata, dict):
                     raise ValueError("mission metadata is not an object")
-                if metadata.get("status") not in self.CAPTURE_STATUSES:
+                if metadata.get("status") not in self.RESTORABLE_STATUSES:
                     continue
                 candidates.append((metadata_path.stat().st_mtime, metadata_path.parent, metadata))
             except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -180,7 +182,7 @@ class StorageService:
                 self._write_metadata_locked()
                 self._logger.info("Mission cancelled because it was superseded: %s", previous_id)
             metadata: dict[str, Any] = {
-                "schema_version": 3,
+                "schema_version": 4,
                 "mission_id": mission_id,
                 "name": clean_name or "mission",
                 "mission_type": mission_type,
@@ -209,6 +211,22 @@ class StorageService:
                 "estimated_video_duration_seconds": None,
                 "cancelled_at": None,
                 "final_mission_state": None,
+                "frame_capture_completed": False,
+                "frame_capture_completed_at": None,
+                "preview_video_state": (
+                    "awaiting_capture" if mission_type == "timelapse" else "not_applicable"
+                ),
+                "preview_video_filename": (
+                    self.PREVIEW_VIDEO_FILENAME if mission_type == "timelapse" else None
+                ),
+                "preview_video_path": (
+                    f"images/{self.PREVIEW_VIDEO_FILENAME}"
+                    if mission_type == "timelapse"
+                    else None
+                ),
+                "preview_video_encoding_started_at": None,
+                "preview_video_encoding_completed_at": None,
+                "preview_video_error": None,
                 "camera": dict(camera),
                 "image_settings": dict(image_settings),
                 "orientation": dict(orientation),
@@ -236,47 +254,7 @@ class StorageService:
         with self._lock:
             if self._active_metadata is None:
                 raise CameraQError("mission_unavailable", "No active mission exists.", 409)
-            self._active_metadata.update(values)
-            if "frames_captured" in values:
-                self._active_metadata["frame_count"] = values["frames_captured"]
-            if "capture_settings" in values:
-                capture_settings = values["capture_settings"]
-                self._active_metadata["capture_interval_seconds"] = capture_settings.get(
-                    "interval_seconds"
-                )
-                self._active_metadata["exposure_time_seconds"] = capture_settings.get(
-                    "exposure_time_seconds"
-                )
-                self._active_metadata["requested_frame_count"] = capture_settings.get(
-                    "calculated_frame_count", capture_settings.get("frame_count")
-                )
-                self._active_metadata["calculated_requested_frame_count"] = (
-                    self._active_metadata["requested_frame_count"]
-                )
-                self._active_metadata["requested_duration_seconds"] = capture_settings.get(
-                    "duration_seconds", capture_settings.get("requested_duration_seconds")
-                )
-                self._active_metadata["requested_duration_hours"] = capture_settings.get(
-                    "duration_hours"
-                )
-                self._active_metadata["requested_duration_minutes"] = capture_settings.get(
-                    "duration_minutes"
-                )
-                self._active_metadata["output_frame_rate"] = capture_settings.get(
-                    "output_frame_rate"
-                )
-                self._active_metadata["capture_span_seconds"] = capture_settings.get(
-                    "capture_span_seconds"
-                )
-                self._active_metadata["estimated_video_duration_seconds"] = (
-                    capture_settings.get("estimated_video_duration_seconds")
-                )
-            if "status" in values:
-                status = values["status"]
-                self._active_metadata["final_mission_state"] = (
-                    status if status in {"completed", "cancelled", "failed"} else None
-                )
-            self._active_metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            self._apply_metadata_values(self._active_metadata, values)
             self._write_metadata_locked()
             return dict(self._active_metadata)
 
@@ -289,6 +267,80 @@ class StorageService:
             self._active_metadata["errors"] = errors[-100:]
             self._active_metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
             self._write_metadata_locked()
+
+    def mission(self, mission_id: str) -> dict[str, Any]:
+        mission_path = self._mission_path(mission_id)
+        try:
+            metadata = json.loads((mission_path / "mission.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CameraQError("mission_not_found", "Mission was not found.", 404) from exc
+        if not isinstance(metadata, dict):
+            raise CameraQError("mission_not_found", "Mission was not found.", 404)
+        return metadata
+
+    def update_mission(self, mission_id: str, **values: Any) -> dict[str, Any]:
+        mission_path = self._mission_path(mission_id)
+        with self._lock:
+            try:
+                metadata = json.loads(
+                    (mission_path / "mission.json").read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                raise CameraQError("mission_not_found", "Mission was not found.", 404) from exc
+            if not isinstance(metadata, dict):
+                raise CameraQError("mission_not_found", "Mission was not found.", 404)
+            self._apply_metadata_values(metadata, values)
+            self._write_metadata_file(mission_path, metadata)
+            if self._active_path == mission_path:
+                self._active_metadata = metadata
+            return dict(metadata)
+
+    def record_mission_error(self, mission_id: str, message: str) -> dict[str, Any]:
+        metadata = self.mission(mission_id)
+        errors = list(metadata.get("errors", []))
+        errors.append(message)
+        return self.update_mission(mission_id, errors=errors[-100:])
+
+    def preview_video_path(self, mission_id: str) -> Path:
+        metadata = self.mission(mission_id)
+        if metadata.get("mission_type") != "timelapse":
+            raise CameraQError("media_not_found", "Media was not found.", 404)
+        relative_path = metadata.get("preview_video_path") or (
+            f"images/{self.PREVIEW_VIDEO_FILENAME}"
+        )
+        if (
+            not isinstance(relative_path, str)
+            or Path(relative_path).as_posix() != relative_path
+            or Path(relative_path).is_absolute()
+            or ".." in Path(relative_path).parts
+        ):
+            raise CameraQError("media_not_found", "Media was not found.", 404)
+        mission_path = self._mission_path(mission_id)
+        selected = (mission_path / relative_path).resolve()
+        try:
+            selected.relative_to(mission_path.resolve())
+        except ValueError as exc:
+            raise CameraQError("media_not_found", "Media was not found.", 404) from exc
+        return selected
+
+    def interrupted_preview_missions(self) -> list[dict[str, Any]]:
+        missions: list[dict[str, Any]] = []
+        for metadata_path in self._root.glob("*/mission.json"):
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                preview_state = metadata.get("preview_video_state")
+                if metadata.get("status") == "generating_preview" or preview_state in {
+                    "queued",
+                    "processing",
+                }:
+                    missions.append(metadata)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                self._logger.warning(
+                    "Preview mission metadata could not be read from %s: %s",
+                    metadata_path,
+                    exc,
+                )
+        return missions
 
     def allocate_image(self) -> tuple[Path, Path, int]:
         self._require_available()
@@ -340,11 +392,21 @@ class StorageService:
                     captured_at = metadata.get("last_frame_at") or datetime.fromtimestamp(
                         stat.st_mtime
                     ).astimezone().isoformat(timespec="seconds")
+                    exposure_time_seconds = metadata.get("exposure_time_seconds")
+                    if exposure_time_seconds is None:
+                        capture_settings = metadata.get("capture_settings")
+                        if isinstance(capture_settings, Mapping):
+                            exposure_time_seconds = capture_settings.get(
+                                "exposure_time_seconds"
+                            )
                     captures.append(
                         {
                             "mission_id": metadata.get("mission_id", metadata_path.parent.name),
                             "filename": image_path.name,
+                            "media_type": "still",
+                            "title": "Still Capture",
                             "captured_at": captured_at,
+                            "exposure_time_seconds": exposure_time_seconds,
                             "resolution": {"width": width, "height": height},
                             "size_bytes": stat.st_size,
                             "_modified_ns": stat.st_mtime_ns,
@@ -365,6 +427,61 @@ class StorageService:
             capture.pop("_modified_ns", None)
         return captures
 
+    def list_media(self) -> list[dict[str, Any]]:
+        media = self.list_captures()
+        for metadata_path in self._root.glob("*/mission.json"):
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if (
+                    metadata.get("mission_type") != "timelapse"
+                    or metadata.get("preview_video_state") != "completed"
+                ):
+                    continue
+                mission_id = metadata.get("mission_id", metadata_path.parent.name)
+                video_path = self.preview_video_path(mission_id)
+                if not video_path.is_file():
+                    continue
+                stat = video_path.stat()
+                created_at = (
+                    metadata.get("preview_video_encoding_completed_at")
+                    or metadata.get("frame_capture_completed_at")
+                    or metadata.get("ended_at")
+                    or datetime.fromtimestamp(stat.st_mtime)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+                media.append(
+                    {
+                        "mission_id": mission_id,
+                        "filename": video_path.name,
+                        "media_type": "video",
+                        "title": "Timelapse Preview",
+                        "captured_at": created_at,
+                        "created_at": created_at,
+                        "resolution": {"width": 1920, "height": 1080},
+                        "size_bytes": stat.st_size,
+                        "_modified_ns": stat.st_mtime_ns,
+                    }
+                )
+            except (OSError, json.JSONDecodeError, ValueError, CameraQError) as exc:
+                self._logger.warning(
+                    "Video library entry could not be read from %s: %s",
+                    metadata_path,
+                    exc,
+                )
+
+        def sort_key(item: dict[str, Any]) -> tuple[float, int]:
+            try:
+                captured = datetime.fromisoformat(item["captured_at"]).timestamp()
+            except (TypeError, ValueError):
+                captured = 0.0
+            return captured, item.get("_modified_ns", 0)
+
+        media.sort(key=sort_key, reverse=True)
+        for item in media:
+            item.pop("_modified_ns", None)
+        return media
+
     def capture_path(self, mission_id: str, filename: str) -> Path:
         if not mission_id or Path(mission_id).name != mission_id:
             raise CameraQError("capture_not_found", "Capture was not found.", 404)
@@ -380,6 +497,25 @@ class StorageService:
         if metadata.get("mission_type") != "still" or not image_path.is_file():
             raise CameraQError("capture_not_found", "Capture was not found.", 404)
         return image_path
+
+    def video_path(self, mission_id: str, filename: str) -> Path:
+        if (
+            not filename
+            or Path(filename).name != filename
+            or filename != self.PREVIEW_VIDEO_FILENAME
+        ):
+            raise CameraQError("media_not_found", "Media was not found.", 404)
+        metadata = self.mission(mission_id)
+        video_path = self.preview_video_path(mission_id)
+        if (
+            metadata.get("mission_type") != "timelapse"
+            or metadata.get("preview_video_state") != "completed"
+            or metadata.get("preview_video_filename", self.PREVIEW_VIDEO_FILENAME)
+            != filename
+            or not video_path.is_file()
+        ):
+            raise CameraQError("media_not_found", "Media was not found.", 404)
+        return video_path
 
     def delete_capture(self, mission_id: str, filename: str) -> dict[str, Any]:
         image_path = self.capture_path(mission_id, filename)
@@ -408,6 +544,56 @@ class StorageService:
         if self._active_path is None or self._active_metadata is None:
             return
         self._write_metadata_file(self._active_path, self._active_metadata)
+
+    def _mission_path(self, mission_id: str) -> Path:
+        if not mission_id or Path(mission_id).name != mission_id:
+            raise CameraQError("mission_not_found", "Mission was not found.", 404)
+        mission_path = self._root / mission_id
+        if not mission_path.is_dir() or not (mission_path / "mission.json").is_file():
+            raise CameraQError("mission_not_found", "Mission was not found.", 404)
+        try:
+            mission_path.resolve().relative_to(self._root.resolve())
+        except ValueError as exc:
+            raise CameraQError("mission_not_found", "Mission was not found.", 404) from exc
+        return mission_path
+
+    @staticmethod
+    def _apply_metadata_values(metadata: dict[str, Any], values: Mapping[str, Any]) -> None:
+        metadata.update(values)
+        if "frames_captured" in values:
+            metadata["frame_count"] = values["frames_captured"]
+        if "capture_settings" in values:
+            capture_settings = values["capture_settings"]
+            metadata["capture_interval_seconds"] = capture_settings.get("interval_seconds")
+            metadata["exposure_time_seconds"] = capture_settings.get(
+                "exposure_time_seconds"
+            )
+            metadata["requested_frame_count"] = capture_settings.get(
+                "calculated_frame_count", capture_settings.get("frame_count")
+            )
+            metadata["calculated_requested_frame_count"] = metadata[
+                "requested_frame_count"
+            ]
+            metadata["requested_duration_seconds"] = capture_settings.get(
+                "duration_seconds", capture_settings.get("requested_duration_seconds")
+            )
+            metadata["requested_duration_hours"] = capture_settings.get("duration_hours")
+            metadata["requested_duration_minutes"] = capture_settings.get(
+                "duration_minutes"
+            )
+            metadata["output_frame_rate"] = capture_settings.get("output_frame_rate")
+            metadata["capture_span_seconds"] = capture_settings.get(
+                "capture_span_seconds"
+            )
+            metadata["estimated_video_duration_seconds"] = capture_settings.get(
+                "estimated_video_duration_seconds"
+            )
+        if "status" in values:
+            status = values["status"]
+            metadata["final_mission_state"] = (
+                status if status in {"completed", "cancelled", "failed"} else None
+            )
+        metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
 
     @staticmethod
     def _write_metadata_file(mission_path: Path, metadata: Mapping[str, Any]) -> None:

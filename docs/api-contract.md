@@ -54,6 +54,10 @@ Suggested fields:
 }
 ```
 
+If frame capture succeeded but preview generation did not, `timelapse.state` remains
+`completed`, its `preview_video_state` is `failed`, and `warnings` includes
+`preview_generation_failed`.
+
 ## 4. Camera
 
 ### GET `/api/camera/status`
@@ -89,7 +93,8 @@ Suggested request:
 
 ```json
 {
-  "mission_name": "test-capture"
+  "mission_name": "test-capture",
+  "exposure_time_seconds": 8
 }
 ```
 
@@ -103,13 +108,18 @@ Suggested response:
     "mission_path": "data/missions/2026-07-14_083012_test-capture",
     "path": "data/missions/2026-07-14_083012_test-capture/images/frame_000001.jpg",
     "captured_at": "2026-07-14T08:30:12-04:00",
-    "frame_number": 1
+    "frame_number": 1,
+    "exposure_time_seconds": 8.0
   }
 }
 ```
 
 Every request creates a new `still` mission. The saved image is always
 `frame_000001.jpg`; an existing active or terminal mission is never reused.
+`exposure_time_seconds` is optional and must be from 0 through 86400. Zero uses the
+existing automatic-exposure behavior. A positive value temporarily applies manual
+exposure for this still and restores automatic exposure afterward. When omitted, the
+saved Capture Settings exposure is used.
 
 ## 5. Configuration
 
@@ -146,8 +156,9 @@ Updates:
 
 `duration_hours` must be a whole number zero or greater, `duration_minutes` must be a
 whole number from 0 through 59, and their total must be greater than zero.
-`interval_seconds` must be greater than zero and greater than or equal to
-`exposure_time_seconds`. The response includes read-only `duration_seconds`,
+`interval_seconds` must be greater than zero, and `exposure_time_seconds` must be zero or
+greater. The settings may be saved when Exposure Time is longer than Capture Interval because
+the shared exposure remains valid for still capture. The response includes read-only `duration_seconds`,
 `calculated_frame_count`, and the compatibility alias `frame_count`.
 
 Schema-v2 callers may still send `frame_count`; the backend translates it to
@@ -172,12 +183,16 @@ Suggested request:
 }
 ```
 
+Starting or scheduling a time-lapse additionally requires Capture Interval to be greater than or
+equal to Exposure Time. A violation returns `Timelapse Capture Interval must be greater than or
+equal to Exposure Time.` Saving settings and one-off still capture do not apply this relationship.
+
 The backend calculates frames as
 `max(1, floor(requested_duration_seconds / interval_seconds))`. The first frame is
 scheduled at elapsed time zero, so the final frame does not fall after the requested
 window. A 40-minute duration and 20-second interval calculates 120 frames. The output
 planning frame rate defaults to 10 fps and is returned for rendered-duration estimates;
-video rendering itself is outside v0.1.
+the automatic review MP4 uses a separate fixed 30 fps encoder setting.
 
 `scheduled_start_at` is optional. An empty or omitted value begins immediately. A naive
 ISO local date/time is interpreted using the Raspberry Pi system timezone and must be in
@@ -252,6 +267,11 @@ Suggested response:
     "remaining_seconds": 20520.0,
     "estimated_completion_at": "2026-07-14T14:29:12-04:00",
     "destination": "data/missions/2026-07-14_083012_tide-test",
+    "frame_capture_completed": false,
+    "preview_video_state": "awaiting_capture",
+    "preview_video_filename": "preview_1080p.mp4",
+    "preview_video_path": "images/preview_1080p.mp4",
+    "preview_video_error": null,
     "scheduled_timezone": "EDT",
     "scheduled_utc_offset": "-04:00",
     "local_timezone": "EDT",
@@ -265,11 +285,13 @@ Suggested response:
 `remaining_seconds` and `estimated_completion_at` are backend-owned timing values.
 While a job is `running` or `stopping`, remaining time is clamped to zero and the
 completion estimate is an offset-aware ISO 8601 timestamp for the final scheduled frame.
-A `completed` job reports zero remaining seconds. `cancelled`, `failed`, and
+A `generating_preview` or `completed` job reports zero remaining seconds. `cancelled`, `failed`, and
 `not_started` jobs report `null` timing values, and terminal jobs do not retain an ETA.
 
 The time-lapse state values are `not_started` (idle), `scheduled`, `running`,
-`stopping`, `completed`, `cancelled`, and `failed`. The legacy `not_started` and British
+`stopping`, `generating_preview`, `completed`, `cancelled`, and `failed`.
+`generating_preview` means frame capture succeeded and the camera has been released
+while the 1080p MP4 is processed. The legacy `not_started` and British
 spelling `cancelled` remain in the v0.1 API for compatibility. Scheduled status includes
 `starts_in_seconds`; all browsers must render from this backend status rather than
 starting their own timers.
@@ -286,11 +308,11 @@ be reconstructed safely.
 
 ## 6.2 Mission metadata schema
 
-Every still and time-lapse mission writes schema version 3 metadata. Core fields are:
+Every new still and time-lapse mission writes schema version 4 metadata. Core fields are:
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "mission_id": "2026-07-21_195500_tide-test",
   "name": "tide-test",
   "mission_type": "timelapse",
@@ -314,7 +336,15 @@ Every still and time-lapse mission writes schema version 3 metadata. Core fields
   "frames_captured": 0,
   "output_frame_rate": 10,
   "estimated_video_duration_seconds": 36.0,
-  "final_mission_state": null
+  "final_mission_state": null,
+  "frame_capture_completed": false,
+  "frame_capture_completed_at": null,
+  "preview_video_state": "awaiting_capture",
+  "preview_video_filename": "preview_1080p.mp4",
+  "preview_video_path": "images/preview_1080p.mp4",
+  "preview_video_encoding_started_at": null,
+  "preview_video_encoding_completed_at": null,
+  "preview_video_error": null
 }
 ```
 
@@ -325,7 +355,10 @@ while `frame_count` and `frames_captured` remain actual-count aliases. `status` 
 the current/final state and `final_mission_state` is populated only for `completed`,
 `cancelled`, or `failed`. Existing schema-v2 readers can continue using the retained
 field names; old scheduled metadata containing only `frame_count` is restored with its
-original frame count.
+original frame count. A preview failure leaves `status=completed`,
+`final_mission_state=completed`, and `frame_capture_completed=true`; the separate preview
+state/error records that post-processing failed while the captured JPEG sequence remains
+valid.
 
 ## 7. Storage
 
@@ -341,12 +374,22 @@ Returns:
 - warning
 - warning_threshold_bytes
 
-## 7.1 Capture Library
+## 7.1 Media Library
 
 ### GET `/api/captures`
 
 Lists completed still-capture JPEGs in reverse chronological order. Each item includes
-`mission_id`, `filename`, `captured_at`, `resolution`, and `size_bytes`.
+`mission_id`, `filename`, `media_type=still`, `captured_at`,
+`exposure_time_seconds`, `resolution`, and
+`size_bytes`. Mission IDs and filenames remain API identifiers even though the browser card does
+not display filenames.
+
+### GET `/api/media`
+
+Lists Library items in reverse chronological order. Still entries retain the fields from
+`/api/captures`; completed preview entries add `media_type=video`, a display `title`,
+creation timestamp, 1920 × 1080 resolution, and file size. Individual time-lapse JPEG
+frames are not listed.
 
 ### GET `/api/captures/<mission_id>/<filename>/thumbnail`
 
@@ -361,6 +404,17 @@ Downloads the unmodified original JPEG as an attachment.
 Deletes the original still JPEG and updates its mission metadata. Browser UI must obtain
 explicit confirmation before calling this endpoint. Time-lapse media is not exposed by
 these Capture Library endpoints.
+
+### GET `/api/videos/<mission_id>/<filename>`
+
+Returns a metadata-declared completed MP4 inline with conditional/range request support
+for the HTML5 player.
+
+### GET `/api/videos/<mission_id>/<filename>/download`
+
+Downloads the same MP4 as an attachment. Both routes accept only a direct mission
+identifier and the fixed `preview_1080p.mp4` filename, verify mission metadata and file
+state, and reject traversal or arbitrary filesystem paths.
 
 ## 8. System
 

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#071018">
+    <title>Help · cameraQ</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <a class="brand" href="{{ url_for('index') }}" aria-label="cameraQ control">camera<span>Q</span></a>
+        <nav class="primary-nav" aria-label="Primary navigation">
+          <a href="{{ url_for('index') }}">Control</a>
+          <a href="{{ url_for('library') }}">Library</a>
+          <a href="{{ url_for('settings') }}">Settings</a>
+          <a class="active" href="{{ url_for('help_page') }}" aria-current="page">Help</a>
+        </nav>
+      </header>
+
+      <main class="page-workspace">
+        <header class="page-heading">
+          <div>
+            <p class="page-kicker">Operator Guide</p>
+            <h1>Help</h1>
+            <p>A concise guide to previewing, capturing, scheduling, monitoring, and retrieving media with cameraQ.</p>
+          </div>
+          <a class="button" href="{{ url_for('index') }}">Open Control</a>
+        </header>
+
+        <div class="help-layout">
+          <nav class="appliance-card help-nav" aria-label="Help topics">
+            <a href="#quick-start">Quick start</a>
+            <a href="#preview">Preview</a>
+            <a href="#still">Still capture</a>
+            <a href="#timelapse">Timelapse</a>
+            <a href="#status">Status</a>
+            <a href="#media">Media</a>
+          </nav>
+
+          <div class="help-content">
+            <section id="quick-start" class="appliance-card help-card">
+              <h2>Quick start</h2>
+              <ol>
+                <li>Confirm the header shows Connected, Ready, and Healthy.</li>
+                <li>Select <strong>Start Preview</strong> and frame the complete image.</li>
+                <li>Set exposure, interval, duration, and whether the timelapse begins now or later.</li>
+                <li>Select <strong>Capture Still</strong> or <strong>Begin Timelapse</strong>.</li>
+                <li>Monitor capture and preview processing in Capture Status, then retrieve media from Library.</li>
+              </ol>
+            </section>
+
+            <section id="preview" class="appliance-card help-card">
+              <h2>Live preview</h2>
+              <p>Start Preview opens the MJPEG camera stream. The complete frame is always shown without cropping. Stop Preview releases preview resources without stopping an active timelapse.</p>
+              <p>The grid button toggles a browser-only Rule of Thirds aid. It is never written into captured media. The refresh button reconnects the browser to the stream without changing capture settings.</p>
+            </section>
+
+            <section id="still" class="appliance-card help-card">
+              <h2>Still capture</h2>
+              <p>Capture Still saves one full-resolution image in a new automatically named mission. Exposure Time applies to the still: zero uses automatic exposure, while a positive value is used temporarily before automatic exposure is restored.</p>
+            </section>
+
+            <section id="timelapse" class="appliance-card help-card">
+              <h2>Timelapse capture</h2>
+              <h3>Start now</h3>
+              <p>Choose Now, review the calculated frame count, and select Begin Timelapse. The first frame is captured immediately.</p>
+              <h3>Schedule on the appliance</h3>
+              <p>Choose Scheduled and enter a future local date and time. The value is interpreted using the Raspberry Pi clock and timezone, even when your browser is elsewhere. The backend owns the schedule; closing the browser does not cancel it.</p>
+              <h3>Stop or cancel</h3>
+              <p>A scheduled mission can be canceled before it starts. A running mission can be stopped safely; frames already captured remain in its mission folder.</p>
+              <h3>Generating Preview</h3>
+              <p>After the last frame, cameraQ releases the camera and asynchronously creates a 1080p review MP4. Original JPEGs remain untouched. Another capture can start; preview encoding pauses while the camera is active.</p>
+            </section>
+
+            <section id="status" class="appliance-card help-card">
+              <h2>Understanding status</h2>
+              <p>Header badges and status cards are refreshed from the appliance. The backend—not the browser—is authoritative.</p>
+              <div class="status-key">
+                <div><span class="status-dot" style="background: var(--good)"></span>Green indicates ready or healthy.</div>
+                <div><span class="status-dot" style="background: var(--accent)"></span>Blue indicates an active operation.</div>
+                <div><span class="status-dot" style="background: var(--warning)"></span>Amber indicates attention or historical power warnings.</div>
+                <div><span class="status-dot" style="background: var(--danger)"></span>Red indicates an active fault or failed operation.</div>
+              </div>
+            </section>
+
+            <section id="media" class="appliance-card help-card">
+              <h2>Media and settings</h2>
+              <p>Library identifies stills and generated timelapse videos with visible media badges. Stills retain original download and confirmed deletion; videos use a native player and provide preview download. Individual timelapse JPEGs remain organized in mission storage.</p>
+              <p>Use Settings for image resolution, JPEG quality, orientation, and detailed read-only diagnostics. Configuration controls are locked while a timelapse is scheduled or running.</p>
+            </section>
+          </div>
+        </div>
+      </main>
+
+      <footer class="app-footer">
+        <span>cameraQ imaging appliance</span>
+        <a href="{{ url_for('settings') }}">Settings and diagnostics</a>
+      </footer>
+    </div>
+  </body>
+</html>

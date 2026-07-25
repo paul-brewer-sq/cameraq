@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import io
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image
 
 from cameraq.camera.mock_backend import MockCameraBackend
 from cameraq.camera.orientation import apply_pillow_orientation, transform_flags
+from cameraq.camera.picamera2_backend import Picamera2Backend
 from cameraq.camera.preview import PreviewOutput
 from cameraq.camera.service import CameraService
 from cameraq.config import OrientationConfig
@@ -71,6 +74,8 @@ def test_mock_camera_produces_preview_and_oriented_still(
     with Image.open(target) as image:
         assert image.size == (240, 320)
     assert camera.status()["state"] == "previewing"
+    assert camera.status()["configured_resolution"] == {"width": 240, "height": 320}
+    assert camera.status()["preview_resolution"] == {"width": 240, "height": 320}
     camera.shutdown()
 
 
@@ -85,3 +90,156 @@ def test_camera_configuration_restarts_active_preview(config_service, recording_
     assert camera.preview_active is True
     assert camera.status()["settings"]["orientation"]["horizontal_mirror"] is True
     camera.shutdown()
+
+
+def test_picamera_preview_recovers_once_from_pipeline_broken_pipe(
+    config_service, monkeypatch
+) -> None:
+    class Camera:
+        def __init__(self, *, fail_start: bool) -> None:
+            self.fail_start = fail_start
+            self.encoder_starts = 0
+            self.encoder_stops = 0
+            self.closed = False
+
+        def start_encoder(self, *_args, **_kwargs) -> None:
+            self.encoder_starts += 1
+
+        def stop_encoder(self, _encoder) -> None:
+            self.encoder_stops += 1
+
+        def start(self) -> None:
+            if self.fail_start:
+                raise RuntimeError("Failed to start camera: Broken pipe")
+
+        def close(self) -> None:
+            self.closed = True
+
+    first = Camera(fail_start=True)
+    replacement = Camera(fail_start=False)
+    backend = Picamera2Backend()
+    backend._camera = first
+    backend._config = config_service.get()
+
+    monkeypatch.setattr(backend, "_new_camera", lambda: replacement)
+    monkeypatch.setattr(backend, "configure", lambda _config: None)
+    monkeypatch.setattr("cameraq.camera.picamera2_backend.time.sleep", lambda _seconds: None)
+    monkeypatch.setitem(
+        sys.modules, "picamera2.encoders", SimpleNamespace(MJPEGEncoder=lambda: object())
+    )
+    monkeypatch.setitem(
+        sys.modules, "picamera2.outputs", SimpleNamespace(FileOutput=lambda output: output)
+    )
+
+    backend.start_preview(PreviewOutput())
+
+    assert first.encoder_starts == 1
+    assert first.encoder_stops == 1
+    assert first.closed is True
+    assert replacement.encoder_starts == 1
+    assert backend._started is True
+    assert backend._preview_active is True
+
+
+def test_picamera_capture_recovery_preserves_manual_exposure(
+    config_service, monkeypatch, tmp_path: Path
+) -> None:
+    class FailingCamera:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def start(self) -> None:
+            raise RuntimeError("Failed to start camera: Broken pipe")
+
+        def close(self) -> None:
+            self.closed = True
+
+    class ReplacementCamera:
+        def __init__(self) -> None:
+            self.controls = []
+            self.capture_path: str | None = None
+            self.stopped = False
+
+        def set_controls(self, controls) -> None:
+            self.controls.append(controls)
+
+        def start(self) -> None:
+            pass
+
+        def capture_metadata(self):
+            return {"ExposureTime": 10_000_000}
+
+        def capture_file(self, path: str, **_kwargs) -> None:
+            self.capture_path = path
+            Path(path).write_bytes(b"jpeg")
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    first = FailingCamera()
+    replacement = ReplacementCamera()
+    backend = Picamera2Backend()
+    backend._camera = first
+    backend._config = config_service.get()
+    backend._exposure_time_seconds = 10.0
+    target = tmp_path / "capture.jpg"
+
+    monkeypatch.setattr(backend, "_new_camera", lambda: replacement)
+    monkeypatch.setattr(backend, "configure", lambda _config: None)
+    monkeypatch.setattr("cameraq.camera.picamera2_backend.time.sleep", lambda _seconds: None)
+
+    backend.capture_file(target)
+
+    assert first.closed is True
+    assert replacement.controls == [
+        {
+            "AeEnable": False,
+            "ExposureTime": 10_000_000,
+            "FrameDurationLimits": (10_000_000, 10_000_000),
+        }
+    ]
+    assert replacement.capture_path == str(target)
+    assert replacement.stopped is True
+    assert target.read_bytes() == b"jpeg"
+
+
+def test_picamera_discards_queued_frames_until_manual_exposure_is_active(
+    config_service, tmp_path: Path
+) -> None:
+    class Camera:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+            self.metadata = iter(
+                [
+                    {"ExposureTime": 10_000},
+                    {"ExposureTime": 500_000},
+                    {"ExposureTime": 1_500_000},
+                ]
+            )
+
+        def capture_metadata(self):
+            exposure = next(self.metadata)
+            self.events.append(f"metadata:{exposure['ExposureTime']}")
+            return exposure
+
+        def capture_file(self, path: str, **_kwargs) -> None:
+            self.events.append("capture")
+            Path(path).write_bytes(b"jpeg")
+
+    camera = Camera()
+    backend = Picamera2Backend()
+    backend._camera = camera
+    backend._config = config_service.get()
+    backend._started = True
+    backend._exposure_time_seconds = 1.5
+    target = tmp_path / "capture.jpg"
+
+    backend.capture_file(target)
+
+    assert camera.events == [
+        "metadata:10000",
+        "metadata:500000",
+        "metadata:1500000",
+        "capture",
+    ]
+    assert target.read_bytes() == b"jpeg"

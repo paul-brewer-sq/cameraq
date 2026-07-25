@@ -32,18 +32,25 @@ class MockCameraBackend:
 
     def info(self) -> dict[str, Any]:
         config = self._require_config()
+        image_width = config.image.width
+        image_height = config.image.height
+        preview_width = config.preview.width
+        preview_height = config.preview.height
+        if config.orientation.rotation in (90, 270):
+            image_width, image_height = image_height, image_width
+            preview_width, preview_height = preview_height, preview_width
         return {
             "available": True,
             "backend": "mock",
             "model": "cameraQ Synthetic Camera",
             "mode": "synthetic",
             "configured_resolution": {
-                "width": config.image.width,
-                "height": config.image.height,
+                "width": image_width,
+                "height": image_height,
             },
             "preview_resolution": {
-                "width": config.preview.width,
-                "height": config.preview.height,
+                "width": preview_width,
+                "height": preview_height,
             },
             "capture_strategy": "shared_stream",
             "exposure_time_seconds": self._exposure_time_seconds,

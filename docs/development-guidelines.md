@@ -81,6 +81,7 @@ Log at minimum:
 - Scheduled-to-running transition and pre-start cancellation
 - Each captured time-lapse frame at an appropriate level
 - Time-lapse stop, completion, cancellation, or failure
+- Preview encoding start, completion/failure, elapsed time, and output filename
 - Storage warnings
 - Power and throttling warnings
 - Configuration changes
@@ -105,6 +106,8 @@ Provide focused tests for:
 - State-driven action visibility and status-bar mission-state mapping
 - Exposure interval validation and mission metadata
 - Capture Library listing, original download, and confirmed-delete API behavior
+- Preview-video command construction, metadata success/failure, missing ffmpeg,
+  restart handling, serialization, and safe Library streaming/download
 - API responses using the mock backend
 - Application startup without a physical camera
 
