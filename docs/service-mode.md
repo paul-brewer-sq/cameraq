@@ -36,6 +36,17 @@ permissions and write access to `config/`, `data/`, and `logs/` in the checkout.
 
 ## Operate the Service
 
+Routine appliance operation uses the cameraQ CLI:
+
+```bash
+cameraq status
+cameraq restart
+cameraq logs
+cameraq logs -f
+```
+
+The lower-level systemd commands remain available for recovery and service installation:
+
 ```bash
 sudo systemctl enable --now cameraq.service
 sudo systemctl start cameraq.service
@@ -72,8 +83,8 @@ in-process event stream.
 After updating the checkout, restart the unit so the running process loads the new code:
 
 ```bash
-git pull
-sudo systemctl restart cameraq.service
+cameraq git update
+cameraq restart
 ```
 
 To prevent automatic startup and stop the current process:

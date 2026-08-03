@@ -14,21 +14,32 @@
     "vertical_mirror": false
   },
   "timelapse": {
-    "interval_seconds": 1.0,
-    "duration_seconds": 60.0,
-    "duration_hours": 0,
-    "duration_minutes": 1,
+    "interval_seconds": 15.0,
+    "duration_seconds": 36000.0,
+    "duration_hours": 10,
+    "duration_minutes": 0,
     "exposure_time_seconds": 0.0,
     "output_frame_rate": 10,
-    "calculated_frame_count": 60,
-    "capture_span_seconds": 59.0,
-    "estimated_video_duration_seconds": 6.0,
-    "frame_count": 60
+    "calculated_frame_count": 2400,
+    "capture_span_seconds": 35985.0,
+    "estimated_video_duration_seconds": 240.0,
+    "frame_count": 2400
   },
   "preview": {
     "width": 1280,
     "height": 720,
     "fps": 10
+  },
+  "reliability": {
+    "capture_timeout_margin_seconds": 5.0,
+    "minimum_capture_timeout_seconds": 10.0,
+    "exposure_timeout_multiplier": 5.0,
+    "watchdog_grace_seconds": 5.0,
+    "watchdog_poll_seconds": 0.25,
+    "camera_restart_delay_seconds": 1.0,
+    "camera_restart_timeout_seconds": 20.0,
+    "worker_termination_grace_seconds": 1.0,
+    "max_recovery_attempts": 3
   },
   "low_storage_warning_threshold_bytes": 1073741824
 }

@@ -47,8 +47,11 @@ Do not add:
 
 ## 4. Camera ownership
 
-- Instantiate Picamera2 once.
+- Instantiate Picamera2 once per camera-worker generation. Restarting the complete
+  worker is the intentional recovery boundary after a native hang.
 - Keep direct camera access inside the camera backend and service.
+- Keep Picamera2/libcamera inside the spawned camera-owner process so native calls can
+  be terminated at a hard deadline.
 - Do not instantiate Picamera2 inside API routes.
 - Coordinate all camera operations through one service.
 - Use explicit state and locking.
@@ -100,6 +103,8 @@ Provide focused tests for:
 - Orientation validation
 - Time-lapse scheduler
 - Job stop behavior
+- Graceful early-stop finalization, in-flight frame completion, repeated-stop
+  idempotency, zero/one-frame handling, and preview failure metadata
 - Immediate and future scheduled mission starts
 - Scheduled-to-running transition, cancellation, persistence, and duplicate prevention
 - Backend clock data, browser countdown contract, refresh, and multi-client state
@@ -115,6 +120,11 @@ Scheduled-time tests shall use the capture service's injectable clock and explic
 the scheduler; the suite shall not wait for real-world appointment times.
 
 Tests shall not require waiting through real capture intervals.
+
+CLI tests shall mock system and network mutations. They shall verify command parsing,
+operator help, health exit status, expected offline Field behavior, `cameraq-mode`
+delegation, reconnect guidance, service readiness polling, journal arguments, safe Git
+updates outside the checkout, and continued `python3 -m cameraq` startup.
 
 ## 8. Simulation mode
 
@@ -153,6 +163,7 @@ Update documentation when behavior changes.
 At minimum keep current:
 
 - README
+- Appliance CLI reference
 - Requirements
 - Architecture
 - API contract

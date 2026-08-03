@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+CAMERAQ_ROOT="@CAMERAQ_ROOT@"
+export CAMERAQ_REPOSITORY="$CAMERAQ_ROOT"
+
+# Isolated mode prevents the caller's working directory, inherited PYTHONPATH,
+# and user site-packages from shadowing the cameraQ package. Pass the absolute
+# source root as data, then make it the first non-system import root.
+exec python3 -I -c '
+import sys
+
+sys.path.insert(0, sys.argv[1])
+
+from cameraq.cli.main import main
+
+raise SystemExit(main(sys.argv[2:]))
+' "$CAMERAQ_ROOT/src" "$@"

@@ -96,9 +96,12 @@ The Preview button shall read `Start Preview` in muted red when inactive, then r
 - Idle: `Begin Time Lapse`.
 - Scheduled: amber `Time Lapse Scheduled` status plus `Cancel Scheduled Mission`.
 - Running: blue `Time Lapse in Progress` status plus `Stop Time Lapse`.
+- Stopping: disabled `Stopping Timelapse…` action and copy explaining that an in-flight
+  capture is finishing safely.
 - Generating preview: `Generating Preview` in mission/status surfaces while capture
-  controls remain available for another mission.
-- Completed, canceled, or failed: `New Mission`.
+  controls remain available for another mission; a user stop identifies early
+  finalization.
+- Completed, completed early, canceled, or failed: `New Mission`.
 
 Status controls are not overloaded as cancel/stop buttons. Actions invalid for the
 current backend state are hidden. Each action is disabled only for its pending request
@@ -172,8 +175,10 @@ Operational status:
 - Live scheduled-start countdown
 - Raspberry Pi timezone name and UTC offset
 
-Unavailable remaining time or ETA is displayed as an em dash. Completed jobs display
-zero remaining time; cancelled, failed, and not-started jobs have no ETA.
+Unavailable remaining time or ETA is displayed as an em dash. Stopping and completed
+jobs display zero remaining time; stopping, completed, cancelled, failed, and
+not-started jobs have no ETA. The authoritative scheduled stop remains visible for
+audit after an early stop.
 
 The interval/exposure relationship is a time-lapse execution rule, not a general settings or still
 capture rule. Saving Capture Settings shall allow Exposure Time to exceed Capture Interval. When
@@ -247,6 +252,8 @@ The pane shall:
 - Provide a Clear View control
 - Avoid deleting the persistent log unless explicitly implemented
 - Make scheduled, started, canceled, stopped, completed, and failed mission events easy to identify
+- Identify successful user-stopped missions as completed early during finalization and
+  on their generated Library video cards
 
 ## 12.1 Media Library page
 
@@ -292,6 +299,9 @@ The frontend shall:
 - Show pending states while requests are active
 - Show clear success and error messages
 - Prevent duplicate button submissions
+- Render `recovering_camera` as an amber transient state with the current attempt count
+- Preserve the red failed mission state while showing whether a partial preview is being
+  generated or is available in the Library
 
 Polling every one or two seconds is acceptable for v0.1.
 

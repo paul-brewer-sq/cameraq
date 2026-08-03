@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -128,3 +129,67 @@ class MockCameraBackend:
         if self._config is None:
             raise RuntimeError("Mock camera has not been initialized.")
         return self._config
+
+
+class FaultInjectingMockCameraBackend(MockCameraBackend):
+    """Deterministic process-safe fault source for reliability validation."""
+
+    def __init__(
+        self,
+        *,
+        capture_actions: list[str] | None = None,
+        initialize_actions: list[str] | None = None,
+        capture_counter: Any = None,
+        initialize_counter: Any = None,
+        capture_started_event: Any = None,
+        capture_release_event: Any = None,
+    ) -> None:
+        super().__init__()
+        self._capture_actions = list(capture_actions or [])
+        self._initialize_actions = list(initialize_actions or [])
+        self._capture_counter = capture_counter
+        self._initialize_counter = initialize_counter
+        self._capture_started_event = capture_started_event
+        self._capture_release_event = capture_release_event
+
+    @staticmethod
+    def _next_action(actions: list[str], counter: Any) -> str:
+        if counter is None:
+            return actions.pop(0) if actions else "success"
+        with counter.get_lock():
+            index = counter.value
+            counter.value += 1
+        return actions[index] if index < len(actions) else "success"
+
+    @staticmethod
+    def _perform_fault(action: str, operation: str) -> None:
+        if action == "success":
+            return
+        if action == "exception":
+            raise RuntimeError(f"Injected {operation} failure")
+        if action == "hang":
+            threading.Event().wait()
+        raise RuntimeError(f"Unknown injected {operation} action: {action}")
+
+    def initialize(self, config: AppConfig) -> None:
+        action = self._next_action(
+            self._initialize_actions,
+            self._initialize_counter,
+        )
+        self._perform_fault(action, "initialization")
+        super().initialize(config)
+
+    def capture_file(self, path: Path) -> None:
+        action = self._next_action(self._capture_actions, self._capture_counter)
+        if self._capture_started_event is not None:
+            self._capture_started_event.set()
+        if action == "block":
+            if self._capture_release_event is None:
+                raise RuntimeError("Injected blocked capture has no release event")
+            if not self._capture_release_event.wait(5):
+                raise RuntimeError("Injected blocked capture was not released")
+            action = "success"
+        elif action == "exit":
+            os._exit(73)
+        self._perform_fault(action, "capture")
+        super().capture_file(path)

@@ -206,10 +206,10 @@ def test_valid_existing_output_is_not_regenerated(
     service.shutdown()
 
 
-def test_interrupted_processing_is_recorded_without_automatic_retry(
+def test_interrupted_processing_resumes_idempotently_after_restart(
     config_service, recording_logger
 ) -> None:
-    calls: list[Any] = []
+    SuccessfulFFmpegProcess.calls.clear()
     storage = StorageService(config_service, recording_logger)
     mission = create_timelapse_mission(storage)
     storage.update_active(preview_video_state="processing")
@@ -219,15 +219,17 @@ def test_interrupted_processing_is_recorded_without_automatic_retry(
         recording_logger,
         update_callback=lambda _mission_id, _metadata: None,
         ffmpeg_locator=lambda _name: "/usr/bin/ffmpeg",
-        process_factory=lambda *args, **kwargs: calls.append((args, kwargs)),
+        process_factory=SuccessfulFFmpegProcess,
     )
-    metadata = storage.mission(mission["mission_id"])
+    metadata = wait_for_preview(
+        storage, mission["mission_id"], state="completed"
+    )
 
-    assert calls == []
+    assert len(SuccessfulFFmpegProcess.calls) == 1
     assert metadata["status"] == "completed"
     assert metadata["frame_capture_completed"] is True
-    assert metadata["preview_video_state"] == "failed"
-    assert "interrupted by an application restart" in metadata["preview_video_error"]
+    assert metadata["preview_video_state"] == "completed"
+    assert metadata["preview_video_error"] is None
     service.shutdown()
 
 

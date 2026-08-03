@@ -50,7 +50,7 @@ def test_media_commit_and_metadata_update(config_service, recording_logger) -> N
     assert metadata["frames_captured"] == 1
 
 
-def test_schema_four_metadata_keeps_duration_and_calculated_frame_count(
+def test_current_metadata_keeps_duration_and_calculated_frame_count(
     config_service, recording_logger
 ) -> None:
     storage = StorageService(config_service, recording_logger)
@@ -76,7 +76,8 @@ def test_schema_four_metadata_keeps_duration_and_calculated_frame_count(
         status="scheduled", capture_settings=mission["capture_settings"]
     )
 
-    assert metadata["schema_version"] == 4
+    assert metadata["schema_version"] == 8
+    assert metadata["exposure_changes"] == []
     assert metadata["requested_duration_seconds"] == 2400
     assert metadata["requested_duration_hours"] == 0
     assert metadata["requested_duration_minutes"] == 40
@@ -87,6 +88,9 @@ def test_schema_four_metadata_keeps_duration_and_calculated_frame_count(
     assert metadata["final_mission_state"] is None
     assert metadata["frame_capture_completed"] is False
     assert metadata["preview_video_state"] == "awaiting_capture"
+    assert metadata["completed_early"] is False
+    assert metadata["user_stopped"] is False
+    assert metadata["stop_requested_at"] is None
 
 
 @pytest.mark.parametrize("terminal_status", ["completed", "cancelled", "failed"])

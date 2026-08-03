@@ -1,5 +1,26 @@
 # Project Journal
 
+## 2026-08-03
+
+### Graceful user-stop finalization
+
+- Changed a running Stop from cancellation/forced camera abort to an interruptible
+  early-success path that finishes any in-flight capture and queues the existing MP4
+  finalizer exactly once.
+- Advanced mission metadata additively to schema version 8 with `stop_requested_at`,
+  `user_stopped`, and `completed_early`; older files remain valid when those fields are
+  absent.
+- Added stopped-early status and Library presentation, explicit zero-frame handling,
+  and focused capture/API/UI/encoder failure coverage.
+
+### Decisions
+
+- Scheduled pre-start cancellation remains distinct from stopping a running mission.
+- A running stop with no usable frame is retained as `cancelled`; one or more usable
+  frames is a successful early completion and uses the normal preview pipeline.
+- Application shutdown retains its separate abort/cleanup behavior and is not treated
+  as a user-stopped mission.
+
 ## 2026-07-14
 
 ### Milestones
@@ -86,3 +107,47 @@
   production encoding remains an external-system task.
 - Preview failure does not turn successful image capture into a failed capture mission.
   Interrupted jobs are not automatically retried after restart.
+
+## 2026-07-26
+
+### Live time-lapse exposure control
+
+- Added `cameraq exposure`, `cameraq exposure auto`, and positive-seconds manual
+  exposure commands backed by focused GET/PUT API endpoints.
+- Made exposure a locked mutable mission value read immediately before every frame;
+  the camera operation applies that snapshot without interrupting an in-flight capture.
+- Advanced mission metadata to schema version 6 with append-only `exposure_changes`
+  history while retaining the latest top-level and nested capture-setting values.
+- Added deterministic tests for next-frame application, uninterrupted mission identity
+  and frame numbering, CLI validation/reporting, API errors, logging, and metadata.
+
+### Decisions
+
+- Live exposure changes do not alter saved global defaults; they belong only to the
+  running mission.
+- Interval, gain, white balance, focus, and generic mutable-parameter machinery remain
+  explicitly out of scope.
+
+### Mission reliability and camera fault recovery
+
+- Moved the real Picamera2/libcamera owner behind a spawned, restartable process with
+  bounded IPC commands and a latest-frame preview bridge.
+- Added exposure-aware capture deadlines, an independent mission progress watchdog,
+  three bounded camera recovery attempts, missed-frame retry, and settings/exposure/
+  preview restoration.
+- Advanced mission metadata to schema version 5 with structured capture failures,
+  recovery history, last-successful-frame data, terminal failure details, watchdog
+  evidence, and completed/expected frame counts.
+- Added failed-mission partial 1080p previews that retain the failed terminal state,
+  resume interrupted partial encoding after restart, and appear as labeled playable/
+  downloadable Library artifacts.
+- Added deterministic mock-process tests for native-style hangs, exceptions, recovery
+  exhaustion, restart failure, frame preservation/numbering, preview continuity, and
+  legitimate 10-second exposure deadlines.
+
+### Decisions
+
+- Threads remain appropriate for mission scheduling and supervision, but cannot bound a
+  native libcamera hang; only the camera-owner child process is disposable.
+- Recovery retries the uncommitted frame number. Existing JPEGs are never overwritten,
+  and preview generation never changes a failed mission into a completed mission.

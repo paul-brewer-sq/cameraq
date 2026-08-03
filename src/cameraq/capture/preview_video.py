@@ -45,13 +45,20 @@ class PreviewVideoService:
         self._process: Any | None = None
         self._process_suspended = False
         self._queued_missions: set[str] = set()
-        self._recover_interrupted_jobs()
+        interrupted_missions = self._interrupted_jobs()
         self._worker = threading.Thread(
             target=self._work,
             name="cameraq-preview-video",
             daemon=True,
         )
         self._worker.start()
+        for metadata in interrupted_missions:
+            mission_id = metadata.get("mission_id")
+            if isinstance(mission_id, str):
+                self.enqueue(
+                    mission_id,
+                    partial=bool(metadata.get("partial_preview")),
+                )
 
     @classmethod
     def ffmpeg_arguments(cls, executable: str) -> list[str]:
@@ -81,14 +88,28 @@ class PreviewVideoService:
             StorageService.PREVIEW_VIDEO_FILENAME,
         ]
 
-    def enqueue(self, mission_id: str) -> None:
+    def enqueue(self, mission_id: str, *, partial: bool | None = None) -> None:
+        current = self._storage.mission(mission_id)
+        partial_preview = (
+            bool(current.get("partial_preview"))
+            if partial is None
+            else bool(partial)
+        )
         output_path = self._storage.preview_video_path(mission_id)
         if self._is_valid_mp4(output_path):
             completed_at = self._now_iso()
+            terminal_values = (
+                {
+                    "status": "failed",
+                    "ended_at": current.get("ended_at") or completed_at,
+                }
+                if partial_preview
+                else {"status": "completed", "ended_at": completed_at}
+            )
             metadata = self._storage.update_mission(
                 mission_id,
-                status="completed",
-                ended_at=completed_at,
+                **terminal_values,
+                partial_preview=partial_preview,
                 preview_video_state="completed",
                 preview_video_filename=output_path.name,
                 preview_video_path=f"images/{output_path.name}",
@@ -107,9 +128,18 @@ class PreviewVideoService:
             if mission_id in self._queued_missions:
                 return
             self._queued_missions.add(mission_id)
+        status_values = (
+            {
+                "status": "failed",
+                "ended_at": current.get("ended_at"),
+            }
+            if partial_preview
+            else {"status": "generating_preview"}
+        )
         metadata = self._storage.update_mission(
             mission_id,
-            status="generating_preview",
+            **status_values,
+            partial_preview=partial_preview,
             preview_video_state="queued",
             preview_video_filename=output_path.name,
             preview_video_path=f"images/{output_path.name}",
@@ -275,10 +305,19 @@ class PreviewVideoService:
         elapsed = round(max(0.0, time.monotonic() - started_monotonic), 3)
         if process.returncode == 0 and self._is_valid_mp4(output_path):
             completed_at = self._now_iso()
+            current = self._storage.mission(mission_id)
+            partial_preview = bool(current.get("partial_preview"))
+            terminal_values = (
+                {
+                    "status": "failed",
+                    "ended_at": current.get("ended_at") or completed_at,
+                }
+                if partial_preview
+                else {"status": "completed", "ended_at": completed_at}
+            )
             metadata = self._storage.update_mission(
                 mission_id,
-                status="completed",
-                ended_at=completed_at,
+                **terminal_values,
                 preview_video_state="completed",
                 preview_video_encoding_completed_at=completed_at,
                 preview_video_error=None,
@@ -305,10 +344,19 @@ class PreviewVideoService:
 
     def _complete_existing_output(self, mission_id: str, output_path: Path) -> None:
         completed_at = self._now_iso()
+        current = self._storage.mission(mission_id)
+        partial_preview = bool(current.get("partial_preview"))
+        terminal_values = (
+            {
+                "status": "failed",
+                "ended_at": current.get("ended_at") or completed_at,
+            }
+            if partial_preview
+            else {"status": "completed", "ended_at": completed_at}
+        )
         metadata = self._storage.update_mission(
             mission_id,
-            status="completed",
-            ended_at=completed_at,
+            **terminal_values,
             preview_video_state="completed",
             preview_video_filename=output_path.name,
             preview_video_path=f"images/{output_path.name}",
@@ -331,11 +379,20 @@ class PreviewVideoService:
     ) -> None:
         completed_at = self._now_iso()
         try:
+            current = self._storage.mission(mission_id)
+            partial_preview = bool(current.get("partial_preview"))
+            terminal_values = (
+                {
+                    "status": "failed",
+                    "ended_at": current.get("ended_at") or completed_at,
+                }
+                if partial_preview
+                else {"status": "completed", "ended_at": completed_at}
+            )
             metadata = self._storage.update_mission(
                 mission_id,
-                status="completed",
-                ended_at=completed_at,
-                frame_capture_completed=True,
+                **terminal_values,
+                frame_capture_completed=not partial_preview,
                 preview_video_state="failed",
                 preview_video_encoding_completed_at=completed_at,
                 preview_video_error=message,
@@ -358,26 +415,19 @@ class PreviewVideoService:
         )
         self._update_callback(mission_id, metadata)
 
-    def _recover_interrupted_jobs(self) -> None:
+    def _interrupted_jobs(self) -> list[dict[str, Any]]:
+        interrupted: list[dict[str, Any]] = []
         for metadata in self._storage.interrupted_preview_missions():
             mission_id = metadata.get("mission_id")
             if not isinstance(mission_id, str):
                 continue
-            try:
-                output_path = self._storage.preview_video_path(mission_id)
-                if self._is_valid_mp4(output_path):
-                    self._complete_existing_output(mission_id, output_path)
-                else:
-                    self._fail_job(
-                        mission_id,
-                        "Preview encoding was interrupted by an application restart; "
-                        "captured JPEG frames remain available.",
-                    )
-            except Exception:
-                self._logger.exception(
-                    "Interrupted preview metadata could not be recovered for mission %s.",
-                    mission_id,
-                )
+            interrupted.append(metadata)
+            self._logger.warning(
+                "Preview generation will resume after application restart: mission=%s partial=%s.",
+                mission_id,
+                bool(metadata.get("partial_preview")),
+            )
+        return interrupted
 
     @staticmethod
     def _diagnostic(value: str | None) -> str:

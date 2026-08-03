@@ -157,7 +157,7 @@
                   Exposure is shared by stills and timelapses. Zero uses automatic exposure.
                 </p>
                 <dl class="capture-estimates" aria-live="polite">
-                  <div><dt>Frames</dt><dd id="estimated-frames">—</dd></div>
+                  <div><dt>Estimated frames</dt><dd id="estimated-frames">—</dd></div>
                   <div><dt>Capture</dt><dd id="estimated-capture-duration">—</dd></div>
                   <div><dt>Video estimate</dt><dd id="estimated-video-duration">—</dd></div>
                 </dl>
@@ -212,12 +212,20 @@
             <div id="capture-status-details" class="capture-status-details" hidden>
               <div class="progress-track" aria-label="Timelapse progress"><span id="job-progress-bar"></span></div>
               <dl class="status-metrics">
-                <div><dt>Frames</dt><dd id="job-progress">0 / 0</dd></div>
-                <div><dt>Elapsed</dt><dd id="job-elapsed">0s</dd></div>
-                <div><dt>Remaining</dt><dd id="job-remaining">—</dd></div>
+                <div><dt>Frames captured</dt><dd id="job-progress">0</dd></div>
+                <div><dt>Estimated frames</dt><dd id="job-estimated-frames">0</dd></div>
+                <div><dt>Elapsed capture</dt><dd id="job-elapsed">0s</dd></div>
+                <div><dt>Remaining mission time</dt><dd id="job-remaining">—</dd></div>
                 <div><dt>ETA</dt><dd id="job-eta">—</dd></div>
-                <div><dt>Scheduled</dt><dd id="job-scheduled-start">—</dd></div>
+                <div><dt>Authoritative stop</dt><dd id="job-stop-at">—</dd></div>
+                <div><dt>Requested duration</dt><dd id="job-requested-duration">—</dd></div>
+                <div><dt>Actual capture duration</dt><dd id="job-actual-duration">—</dd></div>
+                <div><dt>Scheduled start</dt><dd id="job-scheduled-start">—</dd></div>
+                <div><dt>Actual start</dt><dd id="job-actual-start">—</dd></div>
                 <div><dt>Starts in</dt><dd id="job-starts-in">—</dd></div>
+                <div><dt>Actual completion</dt><dd id="job-completed-at">—</dd></div>
+                <div><dt>Skipped slots</dt><dd id="job-skipped-slots">0</dd></div>
+                <div><dt>Completion reason</dt><dd id="job-completion-reason">—</dd></div>
                 <div><dt>Last frame</dt><dd id="job-last-frame">—</dd></div>
                 <div><dt>Destination</dt><dd id="job-destination">—</dd></div>
               </dl>

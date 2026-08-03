@@ -47,7 +47,15 @@ def application_status():
     storage = runtime.storage.status()
     timelapse = runtime.capture.status()
     warnings: list[dict[str, str]] = []
-    if not camera["available"]:
+    if camera["state"] == "recovering_camera":
+        warnings.append(
+            {
+                "code": "camera_recovering",
+                "message": timelapse.get("recovery_message")
+                or "Camera recovery is in progress.",
+            }
+        )
+    elif not camera["available"]:
         warnings.append({"code": "camera_unavailable", "message": camera["initialization_error"] or "Camera unavailable."})
     if storage["warning"]:
         warnings.append({"code": "storage_warning", "message": "Available storage is below the configured threshold."})
@@ -221,6 +229,37 @@ def timelapse_stop():
 @api.get("/timelapse/status")
 def timelapse_status():
     return success(services().capture.status())
+
+
+@api.get("/timelapse/exposure")
+def timelapse_exposure():
+    return success(services().capture.live_exposure())
+
+
+@api.put("/timelapse/exposure")
+def update_timelapse_exposure():
+    data = json_body()
+    allow_fields(data, {"exposure_time_seconds"})
+    if "exposure_time_seconds" not in data:
+        raise CameraQError(
+            "invalid_exposure",
+            "Exposure must be auto or positive seconds.",
+            400,
+        )
+    selected = data["exposure_time_seconds"]
+    command_value = (
+        "auto"
+        if selected == 0
+        else f"{selected:g}"
+        if isinstance(selected, (int, float)) and not isinstance(selected, bool)
+        else str(selected)
+    )
+    return success(
+        services().capture.set_live_exposure(
+            selected,
+            source_command=f"cameraq exposure {command_value}",
+        )
+    )
 
 
 @api.get("/storage/status")

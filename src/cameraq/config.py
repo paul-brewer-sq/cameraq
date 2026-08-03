@@ -94,20 +94,31 @@ def mission_duration_seconds(hours: Any, minutes: Any) -> int:
     return duration
 
 
-def calculate_frame_count(duration_seconds: float, interval_seconds: float) -> int:
-    """Return capture opportunities inside a requested window.
+def calculate_frame_count(
+    duration_seconds: float,
+    interval_seconds: float,
+    exposure_time_seconds: float = 0.0,
+) -> int:
+    """Return an estimated number of capture opportunities inside a window.
 
-    cameraQ captures the first frame immediately at elapsed time zero. Subsequent
-    frames are spaced by ``interval_seconds``. Using floor(duration / interval)
-    matches the appliance's duration-planning semantics and ensures the final
-    scheduled frame is never later than the requested window.
+    The estimate uses start-to-start cadence. A manual exposure is a known lower
+    bound on the practical capture cycle, so the planning cadence is the greater
+    of the requested interval and manual exposure. Automatic exposure and camera
+    or storage overhead are not predictable here, making this an estimate rather
+    than a capture target.
     """
     if duration_seconds <= 0:
         raise ConfigurationError("Mission Duration must be greater than zero.")
     if interval_seconds <= 0:
         raise ConfigurationError("Capture Interval must be greater than zero.")
-    # The small tolerance prevents values such as 0.3 / 0.1 becoming 2.999999.
-    frame_count = max(1, math.floor((duration_seconds / interval_seconds) + 1e-9))
+    if exposure_time_seconds < 0:
+        raise ConfigurationError("Exposure Time must be zero or greater.")
+    planning_interval = max(interval_seconds, exposure_time_seconds)
+    # Slots begin at elapsed zero and must be strictly before the stop boundary.
+    # The small tolerance keeps exact multiples from gaining a boundary slot.
+    frame_count = max(
+        1, math.ceil((duration_seconds / planning_interval) - 1e-9)
+    )
     if frame_count > MAX_TIMELAPSE_FRAMES:
         raise ConfigurationError(
             "Mission settings would capture more than 1,000,000 frames. "
@@ -173,15 +184,31 @@ class TimelapseConfig:
 
     @property
     def frame_count(self) -> int:
-        return calculate_frame_count(self.duration_seconds, self.interval_seconds)
+        """Compatibility alias for the planning-only frame estimate."""
+        return self.estimated_frames
+
+    @property
+    def estimated_frames(self) -> int:
+        return calculate_frame_count(
+            self.duration_seconds,
+            self.interval_seconds,
+            self.exposure_time_seconds,
+        )
+
+    @property
+    def estimated_capture_cycle_seconds(self) -> float:
+        return max(self.interval_seconds, self.exposure_time_seconds)
 
     @property
     def capture_span_seconds(self) -> float:
-        return max(0.0, (self.frame_count - 1) * self.interval_seconds)
+        return max(
+            0.0,
+            (self.estimated_frames - 1) * self.estimated_capture_cycle_seconds,
+        )
 
     @property
     def estimated_video_duration_seconds(self) -> float:
-        return self.frame_count / self.output_frame_rate
+        return self.estimated_frames / self.output_frame_rate
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,13 +218,15 @@ class TimelapseConfig:
             "duration_minutes": self.duration_minutes,
             "exposure_time_seconds": self.exposure_time_seconds,
             "output_frame_rate": self.output_frame_rate,
-            "calculated_frame_count": self.frame_count,
+            "estimated_frames": self.estimated_frames,
+            "estimated_capture_cycle_seconds": self.estimated_capture_cycle_seconds,
+            "calculated_frame_count": self.estimated_frames,
             "capture_span_seconds": self.capture_span_seconds,
             "estimated_video_duration_seconds": round(
                 self.estimated_video_duration_seconds, 3
             ),
             # Compatibility alias for schema-v2 configuration and API clients.
-            "frame_count": self.frame_count,
+            "frame_count": self.estimated_frames,
         }
 
     @classmethod
@@ -252,7 +281,11 @@ class TimelapseConfig:
             exposure_time_seconds=exposure_time_seconds,
             output_frame_rate=output_frame_rate,
         )
-        calculate_frame_count(result.duration_seconds, result.interval_seconds)
+        calculate_frame_count(
+            result.duration_seconds,
+            result.interval_seconds,
+            result.exposure_time_seconds,
+        )
         return result
 
 
@@ -272,6 +305,80 @@ class PreviewConfig:
 
 
 @dataclass(frozen=True)
+class ReliabilityConfig:
+    """Bounded camera-operation and mission-watchdog policy."""
+
+    capture_timeout_margin_seconds: float = 5.0
+    minimum_capture_timeout_seconds: float = 10.0
+    exposure_timeout_multiplier: float = 5.0
+    watchdog_grace_seconds: float = 5.0
+    watchdog_poll_seconds: float = 0.25
+    camera_restart_delay_seconds: float = 1.0
+    camera_restart_timeout_seconds: float = 20.0
+    worker_termination_grace_seconds: float = 1.0
+    max_recovery_attempts: int = 3
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ReliabilityConfig:
+        return cls(
+            capture_timeout_margin_seconds=_number(
+                data.get("capture_timeout_margin_seconds", 5),
+                "reliability.capture_timeout_margin_seconds",
+                0,
+                300,
+            ),
+            minimum_capture_timeout_seconds=_number(
+                data.get("minimum_capture_timeout_seconds", 10),
+                "reliability.minimum_capture_timeout_seconds",
+                0.1,
+                3600,
+            ),
+            exposure_timeout_multiplier=_number(
+                data.get("exposure_timeout_multiplier", 5),
+                "reliability.exposure_timeout_multiplier",
+                1,
+                20,
+            ),
+            watchdog_grace_seconds=_number(
+                data.get("watchdog_grace_seconds", 5),
+                "reliability.watchdog_grace_seconds",
+                0,
+                300,
+            ),
+            watchdog_poll_seconds=_number(
+                data.get("watchdog_poll_seconds", 0.25),
+                "reliability.watchdog_poll_seconds",
+                0.01,
+                60,
+            ),
+            camera_restart_delay_seconds=_number(
+                data.get("camera_restart_delay_seconds", 1),
+                "reliability.camera_restart_delay_seconds",
+                0,
+                60,
+            ),
+            camera_restart_timeout_seconds=_number(
+                data.get("camera_restart_timeout_seconds", 20),
+                "reliability.camera_restart_timeout_seconds",
+                1,
+                300,
+            ),
+            worker_termination_grace_seconds=_number(
+                data.get("worker_termination_grace_seconds", 1),
+                "reliability.worker_termination_grace_seconds",
+                0,
+                30,
+            ),
+            max_recovery_attempts=_integer(
+                data.get("max_recovery_attempts", 3),
+                "reliability.max_recovery_attempts",
+                1,
+                10,
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class AppConfig:
     schema_version: int
     backend: str
@@ -280,6 +387,7 @@ class AppConfig:
     orientation: OrientationConfig
     timelapse: TimelapseConfig
     preview: PreviewConfig
+    reliability: ReliabilityConfig
     low_storage_warning_threshold_bytes: int
 
     @classmethod
@@ -302,6 +410,9 @@ class AppConfig:
                 _mapping(data.get("timelapse", {}), "timelapse")
             ),
             preview=PreviewConfig.from_dict(_mapping(data.get("preview", {}), "preview")),
+            reliability=ReliabilityConfig.from_dict(
+                _mapping(data.get("reliability", {}), "reliability")
+            ),
             low_storage_warning_threshold_bytes=_integer(
                 data.get("low_storage_warning_threshold_bytes", 1073741824),
                 "low_storage_warning_threshold_bytes",
@@ -319,6 +430,7 @@ class AppConfig:
             "orientation": asdict(self.orientation),
             "timelapse": self.timelapse.to_dict(),
             "preview": asdict(self.preview),
+            "reliability": asdict(self.reliability),
             "low_storage_warning_threshold_bytes": self.low_storage_warning_threshold_bytes,
         }
 

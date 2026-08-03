@@ -5,8 +5,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from cameraq.camera.isolated_backend import IsolatedCameraBackend
 from cameraq.camera.mock_backend import MockCameraBackend
-from cameraq.camera.picamera2_backend import Picamera2Backend
 from cameraq.camera.service import CameraService
 from cameraq.capture import CaptureService
 from cameraq.config import AppConfig, ConfigService
@@ -117,7 +117,7 @@ def build_runtime(
     if selected_backend == "mock":
         backend = MockCameraBackend()
     else:
-        backend = Picamera2Backend()
+        backend = IsolatedCameraBackend()
     camera = CameraService(backend, config.get(), logging_service.get_logger("camera_service"))
     camera.initialize()
     capture = CaptureService(camera, storage, config, logging_service.get_logger("capture_service"))

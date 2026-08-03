@@ -69,9 +69,13 @@
               <h3>Schedule on the appliance</h3>
               <p>Choose Scheduled and enter a future local date and time. The value is interpreted using the Raspberry Pi clock and timezone, even when your browser is elsewhere. The backend owns the schedule; closing the browser does not cancel it.</p>
               <h3>Stop or cancel</h3>
-              <p>A scheduled mission can be canceled before it starts. A running mission can be stopped safely; frames already captured remain in its mission folder.</p>
+              <p>A scheduled mission can be canceled before it starts. Stopping a running mission prevents another frame from starting, lets any in-progress capture finish safely, then generates the normal preview video from the saved frames and marks the mission Completed Early. A zero-frame stop is retained as Canceled with no video.</p>
               <h3>Generating Preview</h3>
-              <p>After the last frame, cameraQ releases the camera and asynchronously creates a 1080p review MP4. Original JPEGs remain untouched. Another capture can start; preview encoding pauses while the camera is active.</p>
+              <p>The requested stop time is authoritative. Capture interval is start-to-start: slow exposure, writing, or recovery skips missed slots instead of catching up, and never extends the stop time. Frame totals are estimates only.</p>
+              <p>Manual exposure starts only when its requested exposure can finish by the stop time. Automatic exposure may start any time before the boundary because its duration is unknown. A frame validly started before the boundary is allowed to finish and be saved afterward.</p>
+              <p>After the capture window closes, cameraQ releases the camera and asynchronously creates a 1080p review MP4. Original JPEGs remain untouched. Another capture can start; preview encoding pauses while the camera is active.</p>
+              <h3>Automatic camera recovery</h3>
+              <p>If a frame capture fails or times out, cameraQ shows Recovering Camera, restarts the isolated camera pipeline, reapplies the mission settings, and retries up to three times. If recovery is exhausted, valid JPEGs remain on disk and a labeled partial preview is generated for the Library when frames are available.</p>
             </section>
 
             <section id="status" class="appliance-card help-card">
@@ -87,7 +91,7 @@
 
             <section id="media" class="appliance-card help-card">
               <h2>Media and settings</h2>
-              <p>Library identifies stills and generated timelapse videos with visible media badges. Stills retain original download and confirmed deletion; videos use a native player and provide preview download. Individual timelapse JPEGs remain organized in mission storage.</p>
+              <p>Library identifies stills, completed timelapse videos, stopped-early videos, and failed-mission Partial Videos with visible media badges. Stills retain original download and confirmed deletion; videos use a native player and provide preview download. Individual timelapse JPEGs remain organized in mission storage.</p>
               <p>Use Settings for image resolution, JPEG quality, orientation, and detailed read-only diagnostics. Configuration controls are locked while a timelapse is scheduled or running.</p>
             </section>
           </div>

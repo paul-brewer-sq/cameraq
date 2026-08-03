@@ -55,6 +55,14 @@ def test_status_and_camera_endpoints_report_backend_state(client) -> None:
     assert camera["backend"] == "mock"
 
 
+@pytest.mark.parametrize("path", ["/", "/library", "/settings", "/help"])
+def test_ui_documents_are_not_cached_across_deployments(client, path) -> None:
+    response = client.get(path)
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+
+
 def test_production_app_registers_media_endpoint_once_at_expected_path(
     app, client
 ) -> None:
@@ -197,13 +205,119 @@ def test_timelapse_api_completes_in_background(client) -> None:
     )
     deadline = time.monotonic() + 3
     terminal = started
-    while terminal["state"] in {"running", "stopping", "generating_preview"} and time.monotonic() < deadline:
+    while terminal["state"] in {"running", "recovering_camera", "stopping", "generating_preview"} and time.monotonic() < deadline:
         time.sleep(0.02)
         terminal = assert_success(client.get("/api/timelapse/status"))
 
     assert started["state"] == "running"
     assert terminal["state"] == "completed"
     assert terminal["frames_captured"] == 2
+
+
+def test_stop_api_is_a_noop_when_no_timelapse_is_running(client) -> None:
+    before = assert_success(client.get("/api/timelapse/status"))
+    stopped = assert_success(client.post("/api/timelapse/stop"))
+
+    assert before["state"] == stopped["state"] == "not_started"
+    assert stopped["mission_id"] is None
+
+
+def test_live_exposure_api_reports_and_updates_running_mission(
+    client,
+    app,
+) -> None:
+    started = assert_success(
+        client.post(
+            "/api/timelapse/start",
+            json={
+                "mission_name": "Sunset_2026-07-26",
+                "interval_seconds": 60,
+                "frame_count": 10,
+                "exposure_time_seconds": 0,
+            },
+        ),
+        201,
+    )
+    mission_root = app.extensions["cameraq_services"].config.project_root / "data/missions"
+    original_folders = sorted(path.name for path in mission_root.iterdir())
+
+    current = assert_success(client.get("/api/timelapse/exposure"))
+    manual_five = assert_success(
+        client.put(
+            "/api/timelapse/exposure",
+            json={"exposure_time_seconds": 5},
+        )
+    )
+    manual_ten = assert_success(
+        client.put(
+            "/api/timelapse/exposure",
+            json={"exposure_time_seconds": 10},
+        )
+    )
+    automatic = assert_success(
+        client.put(
+            "/api/timelapse/exposure",
+            json={"exposure_time_seconds": 0},
+        )
+    )
+    status = assert_success(client.get("/api/timelapse/status"))
+    metadata = assert_success(client.get("/api/missions/active"))
+    logs = assert_success(client.get("/api/logs?limit=50"))
+
+    assert current["mode"] == "auto"
+    assert current["mission_name"] == "Sunset_2026-07-26"
+    assert manual_five["exposure_time_seconds"] == 5
+    assert manual_ten["exposure_time_seconds"] == 10
+    assert automatic["mode"] == "auto"
+    assert status["mission_id"] == started["mission_id"]
+    assert status["exposure_time_seconds"] == 0
+    assert metadata["mission_id"] == started["mission_id"]
+    assert metadata["exposure_time_seconds"] == 0
+    assert metadata["capture_settings"]["exposure_time_seconds"] == 0
+    assert [
+        (entry["old"], entry["new"], entry["command"])
+        for entry in metadata["exposure_changes"]
+    ] == [
+        ("auto", 5.0, "cameraq exposure 5"),
+        (5.0, 10.0, "cameraq exposure 10"),
+        (10.0, "auto", "cameraq exposure auto"),
+    ]
+    assert sorted(path.name for path in mission_root.iterdir()) == original_folders
+    messages = [entry["message"] for entry in logs]
+    assert any(
+        "Exposure changed: Auto -> 5.0 s. User: cameraq exposure 5."
+        in message
+        for message in messages
+    )
+    assert any(
+        "Exposure changed: 5.0 s -> 10.0 s. User: cameraq exposure 10."
+        in message
+        for message in messages
+    )
+
+    assert_success(client.post("/api/timelapse/stop"))
+
+
+def test_live_exposure_api_rejects_missing_mission_and_invalid_values(client) -> None:
+    no_mission = client.put(
+        "/api/timelapse/exposure",
+        json={"exposure_time_seconds": 5},
+    )
+    invalid = client.put(
+        "/api/timelapse/exposure",
+        json={"exposure_time_seconds": -1},
+    )
+    missing = client.put("/api/timelapse/exposure", json={})
+
+    assert no_mission.status_code == 409
+    assert no_mission.get_json()["error"] == {
+        "code": "no_active_mission",
+        "message": "No active mission.",
+    }
+    assert invalid.status_code == 400
+    assert invalid.get_json()["error"]["code"] == "invalid_exposure"
+    assert missing.status_code == 400
+    assert missing.get_json()["error"]["code"] == "invalid_exposure"
 
 
 def test_unknown_fields_and_log_limit_are_rejected(client) -> None:
@@ -335,6 +449,27 @@ def test_mission_duration_inputs_replace_editable_frame_count(client) -> None:
     assert "preview at 30 fps" in javascript
 
 
+def test_ui_uses_authoritative_time_progress_and_completion_fields(client) -> None:
+    html = client.get("/").get_data(as_text=True)
+    javascript = client.get("/static/app.js").get_data(as_text=True)
+
+    for field_id in (
+        "job-estimated-frames",
+        "job-stop-at",
+        "job-actual-start",
+        "job-completed-at",
+        "job-requested-duration",
+        "job-actual-duration",
+        "job-skipped-slots",
+        "job-completion-reason",
+    ):
+        assert f'id="{field_id}"' in html
+    assert "Number(job.progress_percent || 0)" in javascript
+    assert "formatTimestamp(job.estimated_completion_at)" in javascript
+    assert "completionReasonLabel(job.completion_reason)" in javascript
+    assert "job.frames_captured / job.total_frames" not in javascript
+
+
 def test_duration_api_calculates_frames_and_rejects_invalid_components(client) -> None:
     started = assert_success(
         client.post(
@@ -351,8 +486,12 @@ def test_duration_api_calculates_frames_and_rejects_invalid_components(client) -
     assert started["total_frames"] == 1
     assert started["requested_duration_seconds"] == 60
 
+    assert_success(client.post("/api/timelapse/stop"))
     deadline = time.monotonic() + 2
-    while assert_success(client.get("/api/timelapse/status"))["state"] == "running" and time.monotonic() < deadline:
+    while assert_success(client.get("/api/timelapse/status"))["state"] in {
+        "running",
+        "stopping",
+    } and time.monotonic() < deadline:
         time.sleep(0.01)
     assert_success(client.post("/api/missions", json={"name": "next"}), 201)
 
@@ -418,10 +557,17 @@ def test_preview_and_timelapse_states_are_independent_across_clients(app) -> Non
     assert_success(first.post("/api/timelapse/stop"))
     deadline = time.monotonic() + 2
     terminal = assert_success(second.get("/api/timelapse/status"))
-    while terminal["state"] in {"running", "stopping"} and time.monotonic() < deadline:
+    while terminal["state"] in {
+        "running",
+        "recovering_camera",
+        "stopping",
+        "generating_preview",
+    } and time.monotonic() < deadline:
         time.sleep(0.01)
         terminal = assert_success(second.get("/api/timelapse/status"))
-    assert terminal["state"] == "cancelled"
+    assert terminal["state"] == "completed"
+    assert terminal["completion_reason"] == "user_stopped"
+    assert terminal["completed_early"] is True
     assert assert_success(first.get("/api/camera/status"))["preview_active"] is True
 
 
@@ -474,6 +620,7 @@ def test_status_bar_maps_backend_mission_states_and_countdown_transition(client)
         ("not_started", "Idle"),
         ("scheduled", "Scheduled"),
         ("running", "Capturing"),
+        ("recovering_camera", "Recovering Camera"),
         ("generating_preview", "Generating Preview"),
         ("completed", "Completed"),
         ("failed", "Failed"),
@@ -481,9 +628,15 @@ def test_status_bar_maps_backend_mission_states_and_countdown_transition(client)
         assert f'{state}: {{ label: "{label}"' in javascript
     assert 'ui.jobStartsIn.textContent = "Starting…"' in javascript
     assert "pollFast();" in javascript
-    assert "setInterval(updateScheduledCountdown, 1000)" in javascript
+    assert 'setInterval(() => runUiUpdate("updateScheduledCountdown"' in javascript
     assert "Frame capture is complete." in javascript
     assert "Original JPEG frames remain available." in javascript
+    assert "Camera Timeout Detected" in javascript
+    assert "Partial preview available" in javascript
+    assert "Any capture already in progress is finishing safely." in javascript
+    assert 'return { label: "Completed Early"' in javascript
+    assert 'job?.state === "stopping"' in javascript
+    assert 'ui.timelapseStop.disabled = state.pending.has("timelapse") || job?.state === "stopping"' in javascript
 
 
 def test_past_scheduled_start_returns_friendly_validation_error(client) -> None:
@@ -547,6 +700,7 @@ def test_media_library_lists_and_serves_stills_and_timelapse_videos(client) -> N
     status = started
     while status["state"] in {
         "running",
+        "recovering_camera",
         "stopping",
         "generating_preview",
     } and time.monotonic() < deadline:
@@ -657,6 +811,7 @@ def test_status_warns_when_capture_succeeds_but_preview_generation_fails(
     status = assert_success(client.get("/api/timelapse/status"))
     while status["state"] in {
         "running",
+        "recovering_camera",
         "stopping",
         "generating_preview",
     } and time.monotonic() < deadline:
@@ -708,7 +863,7 @@ def test_capture_library_page_uses_confirmation_and_original_only_actions(client
     assert 'detail("Exposure", formatExposureSeconds(item.exposure_time_seconds))' in javascript
     assert "card.append(header, thumbnailFrame, content)" in javascript
     assert 'video.preload = "none"' in javascript
-    assert 'mediaType.textContent = isVideo ? "Video" : "Still"' in javascript
+    assert '"Partial Video"' in javascript
     assert 'render(await api("/api/media"' in javascript
     assert "title.textContent = item.filename" not in javascript
     assert "Thumbnail of ${item.filename}" not in javascript

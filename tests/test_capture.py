@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -44,7 +45,12 @@ def wait_for_terminal(capture: CaptureService, timeout: float = 3) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = capture.status()
-        if status["state"] not in {"running", "stopping", "generating_preview"}:
+        if status["state"] not in {
+            "running",
+            "recovering_camera",
+            "stopping",
+            "generating_preview",
+        }:
             return status
         time.sleep(0.01)
     raise AssertionError(f"Time-lapse did not stop: {capture.status()}")
@@ -208,8 +214,10 @@ def test_failed_manual_still_restores_auto_exposure(
     with pytest.raises(CameraQError) as raised:
         capture.capture_still(exposure_time_seconds=4)
 
-    assert raised.value.code == "capture_failed"
-    assert exposure_changes == [4.0, 0.0]
+    assert raised.value.code == "camera_recovery_exhausted"
+    assert exposure_changes[0:2] == [4.0, 0.0]
+    assert exposure_changes[-1] == 0.0
+    assert exposure_changes.count(4.0) == 7
     assert backend.info()["exposure_time_seconds"] == 0
     assert storage.active()["status"] == "failed"
     capture.shutdown()
@@ -286,6 +294,44 @@ def test_preview_failure_keeps_timelapse_capture_completed(
     camera.shutdown()
 
 
+def test_preview_failure_after_early_stop_preserves_successful_frames(
+    config_service, recording_logger
+) -> None:
+    camera, storage, capture = make_capture_services(
+        config_service,
+        recording_logger,
+        ffmpeg_locator=lambda _name: None,
+        preview_process_factory=lambda *_args, **_kwargs: None,
+    )
+    started = capture.start_timelapse(
+        mission_name="early-stop-no-ffmpeg",
+        interval_seconds=60,
+        duration_seconds=600,
+    )
+    deadline = time.monotonic() + 2
+    while capture.status()["frames_captured"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    capture.stop_timelapse()
+    terminal = wait_for_terminal(capture)
+    metadata = storage.mission(started["mission_id"])
+    images = sorted(
+        (storage.root / started["mission_id"] / "images").glob("*.jpg")
+    )
+
+    assert terminal["state"] == "completed"
+    assert terminal["completion_reason"] == "user_stopped"
+    assert terminal["completed_early"] is True
+    assert terminal["preview_video_state"] == "failed"
+    assert "ffmpeg is not installed" in terminal["preview_video_error"]
+    assert metadata["status"] == "completed"
+    assert metadata["frame_capture_completed"] is True
+    assert metadata["captured_frames"] == 1
+    assert [path.name for path in images] == ["frame_000001.jpg"]
+    capture.shutdown()
+    camera.shutdown()
+
+
 def test_each_timelapse_gets_a_new_mission_and_restarts_frame_numbering(
     config_service, recording_logger
 ) -> None:
@@ -323,37 +369,50 @@ def test_each_timelapse_gets_a_new_mission_and_restarts_frame_numbering(
     camera.shutdown()
 
 
-def test_cancelled_timelapse_is_not_reused(config_service, recording_logger) -> None:
+def test_early_stopped_timelapse_is_not_reused(config_service, recording_logger) -> None:
     camera, storage, capture = make_capture_services(config_service, recording_logger)
-    cancelled = capture.start_timelapse(
-        mission_name="cancelled", interval_seconds=60, frame_count=100
+    stopped = capture.start_timelapse(
+        mission_name="stopped-early", interval_seconds=60, frame_count=100
     )
     deadline = time.monotonic() + 2
     while capture.status()["frames_captured"] == 0 and time.monotonic() < deadline:
         time.sleep(0.01)
     capture.stop_timelapse()
-    assert wait_for_terminal(capture)["state"] == "cancelled"
+    assert wait_for_terminal(capture)["state"] == "completed"
 
     replacement = capture.start_timelapse(
         mission_name="replacement", interval_seconds=0.1, frame_count=1
     )
     assert wait_for_terminal(capture)["state"] == "completed"
 
-    assert replacement["mission_id"] != cancelled["mission_id"]
-    assert replacement["destination"] != cancelled["destination"]
+    assert replacement["mission_id"] != stopped["mission_id"]
+    assert replacement["destination"] != stopped["destination"]
     assert (
         config_service.project_root / replacement["destination"] / "images" / "frame_000001.jpg"
     ).is_file()
-    cancelled_metadata = json.loads(
-        (config_service.project_root / cancelled["destination"] / "mission.json").read_text()
+    stopped_metadata = json.loads(
+        (config_service.project_root / stopped["destination"] / "mission.json").read_text()
     )
-    assert cancelled_metadata["status"] == "cancelled"
-    assert cancelled_metadata["frames_captured"] == 1
+    assert stopped_metadata["status"] == "completed"
+    assert stopped_metadata["frames_captured"] == 1
+    assert stopped_metadata["completion_reason"] == "user_stopped"
+    assert stopped_metadata["completed_early"] is True
+    assert stopped_metadata["preview_video_state"] == "completed"
+    early_video = next(
+        item
+        for item in storage.list_media()
+        if item.get("mission_id") == stopped["mission_id"]
+    )
+    assert early_video["title"] == "Timelapse Preview · Stopped Early"
+    assert early_video["completed_early"] is True
+    assert early_video["completion_reason"] == "user_stopped"
     capture.shutdown()
     camera.shutdown()
 
 
-def test_timelapse_stop_interrupts_long_interval(config_service, recording_logger) -> None:
+def test_timelapse_stop_interrupts_long_interval_and_finalizes(
+    config_service, recording_logger
+) -> None:
     camera, storage, capture = make_capture_services(config_service, recording_logger)
     capture.start_timelapse(mission_name="cancel", interval_seconds=60, frame_count=100)
     deadline = time.monotonic() + 2
@@ -364,9 +423,12 @@ def test_timelapse_stop_interrupts_long_interval(config_service, recording_logge
     capture.stop_timelapse()
     terminal = wait_for_terminal(capture)
 
-    assert terminal["state"] == "cancelled"
+    assert terminal["state"] == "completed"
+    assert terminal["completion_reason"] == "user_stopped"
+    assert terminal["completed_early"] is True
     assert time.monotonic() - started < 1
-    assert storage.active()["status"] == "cancelled"
+    assert storage.active()["status"] == "completed"
+    assert storage.active()["preview_video_state"] == "completed"
     capture.shutdown()
     camera.shutdown()
 
@@ -387,8 +449,9 @@ def test_running_timelapse_reports_backend_remaining_time_and_eta(
 
     started_at = datetime.fromisoformat(status["started_at"])
     estimated_at = datetime.fromisoformat(status["estimated_completion_at"])
-    assert estimated_at.timestamp() - started_at.timestamp() == 180
-    assert 0 <= status["remaining_seconds"] <= 180
+    assert estimated_at.timestamp() - started_at.timestamp() == 240
+    assert estimated_at == datetime.fromisoformat(status["stop_at"])
+    assert 0 <= status["remaining_seconds"] <= 240
 
     capture.stop_timelapse()
     wait_for_terminal(capture)
@@ -417,11 +480,14 @@ def test_timelapse_timing_fields_handle_not_started_and_terminal_states(
     capture.start_timelapse(
         mission_name="cancelled", interval_seconds=60, frame_count=10
     )
+    deadline = time.monotonic() + 2
+    while capture.status()["frames_captured"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
     capture.stop_timelapse()
-    cancelled = wait_for_terminal(capture)
-    assert cancelled["state"] == "cancelled"
-    assert cancelled["remaining_seconds"] is None
-    assert cancelled["estimated_completion_at"] is None
+    completed_early = wait_for_terminal(capture)
+    assert completed_early["state"] == "completed"
+    assert completed_early["remaining_seconds"] == 0
+    assert completed_early["estimated_completion_at"] is None
 
     camera._backend.capture_file = lambda _path: (_ for _ in ()).throw(
         RuntimeError("capture failed")
@@ -431,7 +497,7 @@ def test_timelapse_timing_fields_handle_not_started_and_terminal_states(
     )
     failed = wait_for_terminal(capture)
     assert failed["state"] == "failed"
-    assert failed["remaining_seconds"] is None
+    assert failed["remaining_seconds"] == 0
     assert failed["estimated_completion_at"] is None
 
     capture.shutdown()
@@ -472,8 +538,11 @@ def test_future_timelapse_is_persisted_and_transitions_to_running_with_mocked_cl
     messages = [str(message) for _level, message in recording_logger.messages]
     assert any("Time-lapse scheduled for" in message for message in messages)
     assert any("Scheduled time-lapse started at" in message for message in messages)
+    deadline = time.monotonic() + 2
+    while capture.status()["frames_captured"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
     capture.stop_timelapse()
-    assert wait_for_terminal(capture)["state"] == "cancelled"
+    assert wait_for_terminal(capture)["state"] == "completed"
     capture.shutdown()
     camera.shutdown()
 
@@ -556,7 +625,7 @@ def test_scheduled_mission_survives_capture_service_restart(
     restored_camera.shutdown()
 
 
-def test_running_mission_is_marked_failed_after_application_restart(
+def test_running_mission_is_recovered_after_application_restart(
     config_service, recording_logger
 ) -> None:
     camera, storage, capture = make_capture_services(config_service, recording_logger)
@@ -576,7 +645,11 @@ def test_running_mission_is_marked_failed_after_application_restart(
         },
         image_settings=asdict(config.image),
         orientation=asdict(config.orientation),
-        capture_settings=config.timelapse.to_dict(),
+        capture_settings={
+            **config.timelapse.to_dict(),
+            "interval_seconds": 10,
+            "duration_seconds": 60,
+        },
     )
     storage.update_active(
         status="running",
@@ -590,13 +663,14 @@ def test_running_mission_is_marked_failed_after_application_restart(
     restored = restored_capture.status()
     metadata = restored_storage.active()
 
-    assert restored["state"] == "failed"
+    assert restored["state"] == "running"
     assert restored["mission_id"] == mission["mission_id"]
     assert restored["frames_captured"] == 3
-    assert "interrupted by an application restart" in restored["error"]
-    assert metadata["status"] == "failed"
-    assert metadata["ended_at"] is not None
-    assert metadata["errors"][-1] == restored["error"]
+    assert restored["stop_at"] is not None
+    assert metadata["status"] == "running"
+    assert metadata["actual_start_at"] == metadata["started_at"]
+    restored_capture.stop_timelapse()
+    assert wait_for_terminal(restored_capture)["state"] == "completed"
     restored_capture.shutdown()
     restored_camera.shutdown()
 
@@ -677,9 +751,100 @@ def test_manual_exposure_is_applied_and_auto_is_restored(
     wait_for_state(capture, "running")
 
     assert camera.status()["exposure_time_seconds"] == 5
+    deadline = time.monotonic() + 2
+    while capture.status()["frames_captured"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
     capture.stop_timelapse()
-    assert wait_for_terminal(capture)["state"] == "cancelled"
+    assert wait_for_terminal(capture)["state"] == "completed"
     assert camera.status()["exposure_time_seconds"] == 0
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_live_exposure_change_applies_to_next_frame_without_restart(
+    config_service,
+    recording_logger,
+) -> None:
+    camera, storage, capture = make_capture_services(
+        config_service,
+        recording_logger,
+    )
+    backend = camera._backend
+    original_capture_file = backend.capture_file
+    first_capture_started = threading.Event()
+    release_first_capture = threading.Event()
+    frame_exposures: list[float] = []
+
+    def controlled_capture(path) -> None:
+        frame_exposures.append(backend.info()["exposure_time_seconds"])
+        if len(frame_exposures) == 1:
+            first_capture_started.set()
+            assert release_first_capture.wait(2)
+        original_capture_file(path)
+
+    backend.capture_file = controlled_capture
+    started = capture.start_timelapse(
+        mission_name="single-folder",
+        interval_seconds=0.1,
+        frame_count=3,
+        exposure_time_seconds=0,
+    )
+    mission_thread = capture._thread
+    assert first_capture_started.wait(2)
+
+    changed = capture.set_live_exposure(
+        0.05,
+        source_command="cameraq exposure 5",
+    )
+    assert changed["changed"] is True
+    assert changed["old_exposure_time_seconds"] == 0
+    assert changed["exposure_time_seconds"] == 0.05
+    assert capture._thread is mission_thread
+    assert capture.status()["mission_id"] == started["mission_id"]
+    release_first_capture.set()
+
+    terminal = wait_for_terminal(capture)
+    metadata = storage.active()
+    mission_folders = list(
+        (config_service.project_root / "data/missions").iterdir()
+    )
+
+    assert terminal["state"] == "completed"
+    assert terminal["frames_captured"] == 3
+    assert frame_exposures == [0.0, 0.05, 0.05]
+    assert len(mission_folders) == 1
+    assert mission_folders[0].name == started["mission_id"]
+    assert metadata["mission_id"] == started["mission_id"]
+    assert metadata["exposure_time_seconds"] == 0.05
+    assert metadata["capture_settings"]["exposure_time_seconds"] == 0.05
+    assert len(metadata["exposure_changes"]) == 1
+    assert metadata["exposure_changes"][0]["old"] == "auto"
+    assert metadata["exposure_changes"][0]["new"] == 0.05
+    assert metadata["exposure_changes"][0]["command"] == "cameraq exposure 5"
+    assert any(
+        level == "info"
+        and message[0]
+        == "Exposure changed: %s -> %s. User: %s. Mission: %s."
+        and message[1:4] == ("Auto", "0.1 s", "cameraq exposure 5")
+        for level, message in recording_logger.messages
+    )
+    capture.shutdown()
+    camera.shutdown()
+
+
+def test_live_exposure_requires_running_mission(
+    config_service,
+    recording_logger,
+) -> None:
+    camera, _storage, capture = make_capture_services(
+        config_service,
+        recording_logger,
+    )
+
+    with pytest.raises(StateConflictError) as raised:
+        capture.live_exposure()
+
+    assert raised.value.code == "no_active_mission"
     capture.shutdown()
     camera.shutdown()
 
@@ -692,7 +857,7 @@ def test_immediate_and_scheduled_mission_metadata_include_sprint_fields(
         mission_name="metadata-now",
         interval_seconds=0.1,
         frame_count=1,
-        exposure_time_seconds=0.1,
+        exposure_time_seconds=0.05,
     )
     wait_for_terminal(capture)
     immediate_metadata = json.loads(
@@ -716,13 +881,14 @@ def test_immediate_and_scheduled_mission_metadata_include_sprint_fields(
     assert immediate_metadata["scheduled_start_at"] is None
     assert immediate_metadata["started_at"] is not None
     assert immediate_metadata["ended_at"] is not None
-    assert immediate_metadata["schema_version"] == 4
+    assert immediate_metadata["schema_version"] == 8
+    assert immediate_metadata["exposure_changes"] == []
     assert immediate_metadata["requested_duration_seconds"] == 0.1
     assert immediate_metadata["requested_duration_hours"] == 0
     assert immediate_metadata["requested_duration_minutes"] == 0
     assert immediate_metadata["actual_duration_seconds"] is not None
     assert immediate_metadata["capture_interval_seconds"] == 0.1
-    assert immediate_metadata["exposure_time_seconds"] == 0.1
+    assert immediate_metadata["exposure_time_seconds"] == 0.05
     assert immediate_metadata["resolution"] == {"width": 640, "height": 480}
     assert immediate_metadata["frame_count"] == 1
     assert immediate_metadata["requested_frame_count"] == 1

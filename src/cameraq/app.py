@@ -32,6 +32,12 @@ def create_app(
     app.extensions["cameraq_services"] = active_runtime
     app.register_blueprint(api)
 
+    @app.after_request
+    def prevent_stale_ui_documents(response):
+        if response.mimetype == "text/html":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.get("/")
     def index():
         return render_template("index.html")

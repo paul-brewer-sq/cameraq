@@ -31,6 +31,14 @@ cameraq/
 │       ├── __main__.py
 │       ├── app.py
 │       ├── config.py
+│       ├── cli/
+│       │   ├── main.py
+│       │   ├── registry.py
+│       │   ├── status.py
+│       │   ├── wifi.py
+│       │   ├── service.py
+│       │   ├── logs.py
+│       │   └── git.py
 │       ├── camera/
 │       │   ├── __init__.py
 │       │   ├── base.py
@@ -124,7 +132,7 @@ The Capture Service shall:
 - Log capture events
 - Write mission metadata
 - Persist optional scheduled starts and start them from a backend scheduler
-- Queue a 1080p preview encode after successful time-lapse frame capture
+- Queue a 1080p preview encode after successful natural or user-stopped time-lapse frame capture
 
 Long-running jobs shall not block Flask request threads.
 
@@ -224,8 +232,9 @@ failed
 ```
 
 `not_started` is the API's idle value. Scheduled and running are mutually exclusive
-capture states. `generating_preview` means all requested frames are safely stored and
-camera capture is no longer active. The British spelling `cancelled` is retained for API
+capture states. `stopping` means no additional frame may start while an already-started
+capture is allowed to commit. `generating_preview` means the final usable frame set is
+safely stored and camera capture is no longer active. The British spelling `cancelled` is retained for API
 compatibility.
 
 State shall be returned through the API and rendered by the frontend.
@@ -273,6 +282,10 @@ Suggested mission metadata fields:
   "mission_type": "timelapse",
   "scheduled_start_at": null,
   "started_at": "2026-07-14T08:30:12-04:00",
+  "actual_start_at": "2026-07-14T08:30:12-04:00",
+  "stop_at": "2026-07-14T09:30:12-04:00",
+  "stop_requested_at": null,
+  "actual_completed_at": null,
   "ended_at": null,
   "cancelled_at": null,
   "status": "running",
@@ -293,6 +306,9 @@ Suggested mission metadata fields:
   "capture_settings": {},
   "frames_captured": 0,
   "final_mission_state": null,
+  "completion_reason": null,
+  "completed_early": false,
+  "user_stopped": false,
   "frame_capture_completed": false,
   "frame_capture_completed_at": null,
   "preview_video_state": "awaiting_capture",
@@ -342,6 +358,21 @@ Shutdown shall:
 - Flush logs
 - Exit cleanly
 
+The operator executable is a separate entry point:
+
+```bash
+cameraq status
+```
+
+The shell launcher enters `cameraq.cli.main`; it does not enter or replace
+`cameraq.__main__`. Consequently `python3 -m cameraq`, `run-cameraq.sh`, and the
+systemd service continue to start the web application exactly as before.
+
+The CLI uses a shared command registry to build argparse and the `cameraq cli`
+operator reference. Command handlers are separated by responsibility. Wi-Fi handlers
+perform no NetworkManager mutations themselves: they delegate dry-run, systemd-backed
+transition, rollback, and persistence to the installed `cameraq-mode` implementation.
+
 ## 12. v0.1 implementation decisions
 
 The implemented package keeps the documented service boundaries while using a smaller route layout:
@@ -375,37 +406,56 @@ src/cameraq/
 
 Configuration and mission metadata are written to temporary files in their destination directories, flushed, and atomically replaced. The capture service writes camera output to a temporary media path and moves it into its final unique name only after a nonempty capture succeeds.
 
-The real camera backend uses a full-resolution main stream and a lower-resolution MJPEG preview stream where supported. Preview clients share one encoder and latest-frame condition buffer. Browser disconnects do not instantiate or release camera objects.
+The real camera backend uses a full-resolution main stream and a lower-resolution MJPEG
+preview stream where supported. Picamera2 and libcamera live in one spawned, dedicated
+camera-owner process behind `IsolatedCameraBackend`; the Flask and mission-supervisor
+process never invokes native camera code directly. Serialized IPC commands have hard
+deadlines. A nonresponsive child is terminated and reaped, which provides a genuine
+kill boundary that a Python thread cannot. Preview JPEGs cross a bounded latest-frame
+queue into the existing `PreviewOutput` buffer. Browser disconnects do not instantiate
+or release camera objects.
 
 The validated PiSP/IMX477 pipeline handles 0-degree, 180-degree, horizontal-mirror, and vertical-mirror transforms in hardware. Transpose-based 90-degree and 270-degree modes use a YUV preview stream transformed with Pillow and an RGB main stream captured and saved once through Pillow. Status reports the final, transposed dimensions and the active capture strategy.
 
-Time-lapse planning stores requested duration as seconds, exposes whole hours/minutes,
-and calculates frames with `max(1, floor(duration / interval))`. The first frame remains
-scheduled at elapsed time zero, preserving existing capture cadence while ensuring the
-last frame is not later than the requested window. The separate capture span is
-`(calculated frames - 1) × interval` and continues to drive running ETA/remaining-time
-semantics. Legacy frame-count settings are converted to `frame_count × interval`.
+Time-lapse planning stores requested duration as seconds and exposes whole hours/minutes.
+`estimated_frames` uses the greater of requested interval and manual exposure as a
+known lower-bound practical start-to-start cycle. It is display/planning metadata only.
+The capture worker terminates from the authoritative `stop_at`, never from that estimate.
+Legacy frame-count settings are converted to `frame_count × interval` duration.
 
-Time-lapse jobs use one daemon worker, stop/wake events, monotonic capture deadlines, and
-atomic status snapshots. Immediate starts use the worker directly. Scheduled starts use
+Time-lapse jobs use one daemon mission thread, stop/wake events, a monotonic stop
+deadline derived from persisted wall-clock `stop_at`, an independent mission watchdog,
+and atomic status snapshots. Each camera-operation deadline
+includes the manual-exposure settle/capture budget and configurable margin. Expected
+progress is based on absolute start-to-start slots. Slots missed during capture,
+writing, or recovery are skipped rather than replayed. Immediate starts use the worker directly. Scheduled starts use
 the same worker to wait against Raspberry Pi local system time before taking the lock and
 transitioning to capture, preventing duplicate starts across browser clients. The
-backend derives nonnegative remaining time from the active schedule and reports absolute,
+backend derives nonnegative remaining time from `stop_at` and reports absolute,
 offset-aware scheduled/start/completion timestamps plus the current backend timestamp.
 Browsers format those values, calibrate a one-second display countdown, and refresh at
 zero without owning the schedule.
 
+Exposure is the sole mutable running-mission capture parameter. The mission supervisor
+stores it in its locked status and atomically mirrors it to `mission.json`. Immediately
+before each frame, the capture loop snapshots that value and passes it into the camera
+service. The camera service applies the control under the same serialized camera
+operation lock used for capture, so an in-flight frame cannot be reconfigured and the
+next frame uses the update. Interval, duration, scheduler target, frame allocation,
+mission thread, and mission folder remain immutable.
+
 Mission JSON is the persistence boundary. `StorageService` restores the latest active
 mission on startup, and `CaptureService` recreates a waiting scheduler for a persisted
-`scheduled` mission. If the scheduled time passed while the application was stopped, the
-worker begins after startup. Graceful shutdown wakes a scheduled worker without changing
-the persisted mission. Running captures are not resumable because camera pipeline and
-monotonic deadline state cannot be reconstructed; startup marks an interrupted running
-mission `failed` while retaining its frames.
+`scheduled` mission. If its `stop_at` already passed, it is finalized as
+`scheduled_window_expired` without capture. An interrupted running/recovering mission
+reads the original wall-clock `stop_at`; if time remains, cameraQ derives a new
+process-local monotonic deadline and resumes at the first eligible absolute slot.
+Monotonic timestamps are never persisted.
 
-Schema version 4 retains schema-v2/v3 timing and frame-count field names and adds
-frame-capture completion plus preview-video state, path, timestamps, and errors. This is
-an additive compatibility change. New Mission
+Schema version 8 retains legacy aliases and the version-7 requested/actual timing,
+authoritative `stop_at`, estimated/actual/skipped counts, idempotent finalization
+evidence, and stable completion reasons. It additively records `stop_requested_at`,
+`user_stopped`, and `completed_early`; missing fields in older metadata remain valid. New Mission
 creation is the backend-authoritative terminal-to-idle transition for the time-lapse UI.
 
 Frontend actions are rendered from polled backend state. Scheduled and running states
@@ -435,8 +485,27 @@ runs fixed 30 fps H.264/yuv420p 1920 × 1080 scaling/padding and writes
 `images/preview_1080p.mp4`; originals are untouched. Success moves the mission to
 `completed`. Failure also ends at `completed` because capture succeeded, while
 `preview_video_state=failed` and `preview_video_error` preserve the post-processing
-failure. Startup never requeues interrupted work. It accepts an already valid fast-start
-MP4 or records the interrupted preview as failed.
+failure. A camera-recovery failure remains mission `failed`; if valid frames exist, the
+same encoder creates a partial artifact without changing that terminal state. Startup
+requeues interrupted partial previews, accepts an already valid fast-start MP4, and
+continues to record interrupted normal completed-mission encodes as preview failures.
+
+A running user Stop sets the mission to `stopping`, persists the request, and wakes the
+mission loop without invoking the camera abort boundary. The loop therefore finishes an
+in-flight exposure/write but starts no new frame. With at least one committed JPEG, the
+same idempotent successful finalizer used by the scheduled end records the actual end
+and count, sets `completed_early=true`, and queues the same encoder exactly once. With no
+usable JPEG, the mission closes as `cancelled` and no encoder is queued. A Stop received
+after finalization begins is an idempotent no-op.
+
+Hard camera-worker termination is reserved for two explicit ownership boundaries: a
+camera operation that has exceeded its reliability deadline, and application shutdown.
+Stopping one time-lapse, cancelling a scheduled mission, and stopping preview never use
+that boundary. If the isolated worker exits unexpectedly, the operation that observed
+the lost IPC connection fails with the original worker-exit cause, the dead process and
+connection are reaped, and the next explicit preview, still, or time-lapse operation
+makes one serialized restart attempt. Recovery does not turn the failed operation into a
+success or retry indefinitely.
 
 Mission storage maintains one process-local current mission pointer, but capture actions
 never reuse it. Terminal mission folders are historical records, and the storage layer

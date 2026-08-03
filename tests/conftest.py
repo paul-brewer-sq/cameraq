@@ -57,6 +57,17 @@ def config_data() -> dict:
             "output_frame_rate": 10,
         },
         "preview": {"width": 320, "height": 240, "fps": 5},
+        "reliability": {
+            "capture_timeout_margin_seconds": 0.05,
+            "minimum_capture_timeout_seconds": 0.1,
+            "exposure_timeout_multiplier": 5,
+            "watchdog_grace_seconds": 0.05,
+            "watchdog_poll_seconds": 0.01,
+            "camera_restart_delay_seconds": 0.01,
+            "camera_restart_timeout_seconds": 1,
+            "worker_termination_grace_seconds": 0.05,
+            "max_recovery_attempts": 3,
+        },
         "low_storage_warning_threshold_bytes": 1024,
     }
 

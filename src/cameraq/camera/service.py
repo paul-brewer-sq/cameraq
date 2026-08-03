@@ -8,6 +8,7 @@ from cameraq.config import AppConfig
 from cameraq.errors import CameraQError, CameraUnavailableError, StateConflictError
 
 from .base import CameraBackend
+from .isolated_backend import CameraWorkerExited, CameraWorkerTimeout
 from .preview import PreviewOutput
 
 
@@ -21,8 +22,11 @@ class CameraService:
         self._state = "unavailable"
         self._available = False
         self._preview_active = False
+        self._recovery_preview_requested = False
         self._timelapse_active = False
         self._initialization_error: str | None = None
+        self._initialized_once = False
+        self._worker_recovery_pending = False
         self.preview_output = PreviewOutput()
 
     def initialize(self) -> None:
@@ -32,6 +36,8 @@ class CameraService:
                 self._available = True
                 self._state = "idle"
                 self._initialization_error = None
+                self._initialized_once = True
+                self._worker_recovery_pending = False
             self._logger.info("Camera initialized: %s", self._backend.info().get("model"))
         except Exception as exc:
             with self._state_lock:
@@ -91,8 +97,40 @@ class CameraService:
             detail = f" Camera initialization failed: {self._initialization_error}" if self._initialization_error else ""
             raise CameraUnavailableError(f"No supported camera is available.{detail}")
 
+    def _record_worker_failure(self, exc: Exception) -> None:
+        if not isinstance(exc, (CameraWorkerExited, CameraWorkerTimeout)):
+            return
+        with self._state_lock:
+            self._recovery_preview_requested = (
+                self._preview_active or self._recovery_preview_requested
+            )
+            self._preview_active = False
+            self._available = False
+            self._worker_recovery_pending = self._initialized_once
+            self._initialization_error = str(exc)
+            self._state = "error"
+
+    def _recover_worker_for_operation(self, operation: str) -> None:
+        with self._state_lock:
+            should_recover = (
+                not self._available and self._worker_recovery_pending
+            )
+        if not should_recover:
+            return
+        self._logger.warning(
+            "Restarting the camera worker before %s after an unexpected worker failure.",
+            operation,
+        )
+        try:
+            self.recover_camera()
+        except Exception as exc:
+            raise CameraUnavailableError(
+                f"The camera worker could not be restarted before {operation}: {exc}"
+            ) from exc
+
     def start_preview(self) -> dict[str, Any]:
         with self._operation_lock:
+            self._recover_worker_for_operation("preview start")
             self._require_available()
             if self.preview_active:
                 return self.status()
@@ -104,6 +142,7 @@ class CameraService:
                     self._state = "timelapse_running" if self._timelapse_active else "previewing"
                 self._logger.info("Preview started.")
             except Exception as exc:
+                self._record_worker_failure(exc)
                 with self._state_lock:
                     self._state = "error"
                 self._logger.exception("Preview start failed: %s", exc)
@@ -117,6 +156,7 @@ class CameraService:
             try:
                 self._backend.stop_preview()
             except Exception as exc:
+                self._record_worker_failure(exc)
                 with self._state_lock:
                     self._state = "error"
                 self._logger.exception("Preview stop failed: %s", exc)
@@ -154,6 +194,7 @@ class CameraService:
                     self._state = "previewing" if self._preview_active else "idle"
                 self._logger.info("Camera configuration applied.")
             except Exception as exc:
+                self._record_worker_failure(exc)
                 with self._state_lock:
                     self._state = "error"
                     self._preview_active = False
@@ -168,8 +209,10 @@ class CameraService:
         *,
         timelapse: bool = False,
         exposure_time_seconds: float = 0.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         with self._operation_lock:
+            self._recover_worker_for_operation("image capture")
             self._require_available()
             if self.timelapse_active and not timelapse:
                 raise StateConflictError(
@@ -182,13 +225,19 @@ class CameraService:
             capture_error: Exception | None = None
             exposure_restore_error: Exception | None = None
             try:
-                if manual_still_exposure:
+                if timelapse:
+                    self._apply_exposure(exposure_time_seconds)
+                elif manual_still_exposure:
                     self._apply_exposure(exposure_time_seconds)
                     self._logger.info(
                         "Manual still exposure applied: %.3f seconds.",
                         exposure_time_seconds,
                     )
-                self._backend.capture_file(path)
+                bounded_capture = getattr(self._backend, "capture_file_bounded", None)
+                if timeout_seconds is not None and callable(bounded_capture):
+                    bounded_capture(path, timeout_seconds)
+                else:
+                    self._backend.capture_file(path)
             except Exception as exc:
                 capture_error = exc
                 self._logger.exception("Image capture failed: %s", exc)
@@ -199,10 +248,16 @@ class CameraService:
                     )
 
             if capture_error is not None:
+                self._record_worker_failure(capture_error)
                 with self._state_lock:
                     self._state = "error"
+                failure_code = (
+                    "camera_capture_timeout"
+                    if isinstance(capture_error, (CameraWorkerTimeout, TimeoutError))
+                    else "capture_failed"
+                )
                 raise CameraQError(
-                    "capture_failed",
+                    failure_code,
                     f"Image capture failed: {capture_error}",
                     500,
                 ) from capture_error
@@ -224,12 +279,92 @@ class CameraService:
                     else "idle"
                 )
 
+    def recover_camera(self, exposure_time_seconds: float = 0.0) -> None:
+        """Replace/reinitialize the backend and restore the active camera policy."""
+
+        with self._operation_lock:
+            with self._state_lock:
+                was_previewing = (
+                    self._preview_active or self._recovery_preview_requested
+                )
+                was_timelapse = self._timelapse_active
+                self._recovery_preview_requested = was_previewing
+                self._state = "recovering_camera"
+                self._preview_active = False
+            self.preview_output.clear()
+            try:
+                restart = getattr(self._backend, "restart", None)
+                if callable(restart):
+                    restart(
+                        self._config,
+                        timeout_seconds=(
+                            self._config.reliability.camera_restart_timeout_seconds
+                        ),
+                    )
+                else:
+                    self._backend.shutdown()
+                    self._backend.initialize(self._config)
+                self._backend.set_exposure(exposure_time_seconds)
+                if was_previewing:
+                    self._backend.start_preview(self.preview_output)
+                with self._state_lock:
+                    self._available = True
+                    self._initialization_error = None
+                    self._initialized_once = True
+                    self._worker_recovery_pending = False
+                    self._preview_active = was_previewing
+                    self._recovery_preview_requested = False
+                    self._timelapse_active = was_timelapse
+                    self._state = (
+                        "timelapse_running"
+                        if was_timelapse
+                        else "capturing_still"
+                    )
+            except Exception as exc:
+                with self._state_lock:
+                    self._available = False
+                    self._preview_active = False
+                    self._recovery_preview_requested = was_previewing
+                    self._timelapse_active = was_timelapse
+                    self._initialization_error = str(exc)
+                    self._worker_recovery_pending = self._initialized_once
+                    self._state = "error"
+                self._logger.exception("Camera recovery initialization failed: %s", exc)
+                raise
+
+    def mark_recovering(self) -> None:
+        with self._state_lock:
+            self._state = "recovering_camera"
+
+    def abort_active_operation(self) -> bool:
+        """Compatibility wrapper for hard recovery and shutdown boundaries."""
+
+        abort = getattr(self._backend, "abort_active_operation", None)
+        if not callable(abort):
+            return False
+        return bool(abort())
+
+    def abort_timed_out_operation(self) -> bool:
+        """Terminate only an operation already declared timed out."""
+
+        return self.abort_active_operation()
+
+    def abort_for_application_shutdown(self) -> bool:
+        """Unblock runtime shutdown when a camera command cannot return."""
+
+        return self.abort_active_operation()
+
     def begin_timelapse(self, exposure_time_seconds: float = 0.0) -> None:
         with self._operation_lock:
+            self._recover_worker_for_operation("time-lapse start")
             self._require_available()
             if self.timelapse_active:
                 raise StateConflictError("timelapse_already_running", "A time-lapse job is already active.")
-            self._apply_exposure(exposure_time_seconds)
+            try:
+                self._apply_exposure(exposure_time_seconds)
+            except Exception as exc:
+                self._record_worker_failure(exc)
+                raise
             with self._state_lock:
                 self._timelapse_active = True
                 self._state = "timelapse_running"
@@ -257,6 +392,7 @@ class CameraService:
         try:
             self._apply_exposure(0.0)
         except Exception as exc:
+            self._record_worker_failure(exc)
             self._logger.exception(failure_message, exc)
             return exc
         return None
@@ -271,6 +407,8 @@ class CameraService:
                 with self._state_lock:
                     self._available = False
                     self._preview_active = False
+                    self._recovery_preview_requested = False
+                    self._worker_recovery_pending = False
                     self._timelapse_active = False
                     self._state = "unavailable"
                 self.preview_output.clear()

@@ -19,8 +19,8 @@ from cameraq.errors import CameraQError
 
 
 class StorageService:
-    CAPTURE_STATUSES = {"active", "scheduled", "running"}
-    RESTORABLE_STATUSES = CAPTURE_STATUSES | {"generating_preview"}
+    CAPTURE_STATUSES = {"active", "scheduled", "running", "recovering_camera"}
+    RESTORABLE_STATUSES = CAPTURE_STATUSES | {"stopping", "generating_preview"}
     PREVIEW_VIDEO_FILENAME = "preview_1080p.mp4"
 
     def __init__(self, config: ConfigService, logger: Any) -> None:
@@ -182,16 +182,19 @@ class StorageService:
                 self._write_metadata_locked()
                 self._logger.info("Mission cancelled because it was superseded: %s", previous_id)
             metadata: dict[str, Any] = {
-                "schema_version": 4,
+                "schema_version": 8,
                 "mission_id": mission_id,
                 "name": clean_name or "mission",
                 "mission_type": mission_type,
                 "created_at": now,
                 "updated_at": now,
                 "started_at": None,
+                "actual_start_at": None,
                 "ended_at": None,
+                "actual_completed_at": None,
                 "status": "active",
                 "scheduled_start_at": None,
+                "stop_at": None,
                 "requested_duration_seconds": None,
                 "requested_duration_hours": None,
                 "requested_duration_minutes": None,
@@ -199,6 +202,7 @@ class StorageService:
                 "actual_duration_seconds": None,
                 "capture_interval_seconds": None,
                 "exposure_time_seconds": None,
+                "exposure_changes": [],
                 "resolution": camera.get("resolution")
                 or {
                     "width": image_settings.get("width"),
@@ -206,13 +210,40 @@ class StorageService:
                 },
                 "requested_frame_count": None,
                 "calculated_requested_frame_count": None,
+                "estimated_frames": None,
                 "frame_count": 0,
+                "captured_frames": 0,
+                "skipped_capture_slots": 0,
+                "next_capture_slot_index": 0,
                 "output_frame_rate": None,
                 "estimated_video_duration_seconds": None,
                 "cancelled_at": None,
                 "final_mission_state": None,
+                "terminal_mission_state": None,
+                "completion_reason": None,
+                "completed_early": False,
+                "user_stopped": False,
+                "capture_finalized_at": None,
+                "cancellation_requested_at": None,
+                "stop_requested_at": None,
                 "frame_capture_completed": False,
                 "frame_capture_completed_at": None,
+                "capture_ended_at": None,
+                "failure_at": None,
+                "completed_frame_count": 0,
+                "expected_frame_estimate": None,
+                "capture_failures": [],
+                "consecutive_capture_failures": 0,
+                "recovery_attempt_count": 0,
+                "recovery_started_at": None,
+                "recovery_completed_at": None,
+                "recovery_attempt_details": [],
+                "last_successful_frame_at": None,
+                "last_successful_frame_number": None,
+                "failure_code": None,
+                "failure_message": None,
+                "partial_preview": False,
+                "watchdog_triggered_at": None,
                 "preview_video_state": (
                     "awaiting_capture" if mission_type == "timelapse" else "not_applicable"
                 ),
@@ -227,6 +258,8 @@ class StorageService:
                 "preview_video_encoding_started_at": None,
                 "preview_video_encoding_completed_at": None,
                 "preview_video_error": None,
+                "preview_generation_queued": False,
+                "preview_generation_queued_at": None,
                 "camera": dict(camera),
                 "image_settings": dict(image_settings),
                 "orientation": dict(orientation),
@@ -455,11 +488,25 @@ class StorageService:
                         "mission_id": mission_id,
                         "filename": video_path.name,
                         "media_type": "video",
-                        "title": "Timelapse Preview",
+                        "title": (
+                            "Partial Timelapse Preview"
+                            if metadata.get("partial_preview")
+                            else "Timelapse Preview · Stopped Early"
+                            if metadata.get("completed_early")
+                            else "Timelapse Preview"
+                        ),
                         "captured_at": created_at,
                         "created_at": created_at,
                         "resolution": {"width": 1920, "height": 1080},
                         "size_bytes": stat.st_size,
+                        "partial_preview": bool(metadata.get("partial_preview")),
+                        "completed_early": bool(metadata.get("completed_early")),
+                        "completion_reason": metadata.get("completion_reason"),
+                        "mission_state": (
+                            metadata.get("terminal_mission_state")
+                            or metadata.get("final_mission_state")
+                            or metadata.get("status")
+                        ),
                         "_modified_ns": stat.st_mtime_ns,
                     }
                 )
@@ -528,6 +575,7 @@ class StorageService:
                 now = datetime.now().astimezone().isoformat(timespec="seconds")
                 metadata.update(
                     frames_captured=remaining,
+                    captured_frames=remaining,
                     frame_count=remaining,
                     media_deleted_at=now,
                     updated_at=now,
@@ -562,6 +610,16 @@ class StorageService:
         metadata.update(values)
         if "frames_captured" in values:
             metadata["frame_count"] = values["frames_captured"]
+            metadata["captured_frames"] = values["frames_captured"]
+        elif "captured_frames" in values:
+            metadata["frames_captured"] = values["captured_frames"]
+            metadata["frame_count"] = values["captured_frames"]
+        if "actual_start_at" in values:
+            metadata["started_at"] = values["actual_start_at"]
+        elif "started_at" in values and not metadata.get("actual_start_at"):
+            metadata["actual_start_at"] = values["started_at"]
+        if "actual_completed_at" in values and values["actual_completed_at"] is not None:
+            metadata["capture_ended_at"] = values["actual_completed_at"]
         if "capture_settings" in values:
             capture_settings = values["capture_settings"]
             metadata["capture_interval_seconds"] = capture_settings.get("interval_seconds")
@@ -569,11 +627,15 @@ class StorageService:
                 "exposure_time_seconds"
             )
             metadata["requested_frame_count"] = capture_settings.get(
-                "calculated_frame_count", capture_settings.get("frame_count")
+                "estimated_frames",
+                capture_settings.get(
+                    "calculated_frame_count", capture_settings.get("frame_count")
+                ),
             )
             metadata["calculated_requested_frame_count"] = metadata[
                 "requested_frame_count"
             ]
+            metadata["estimated_frames"] = metadata["requested_frame_count"]
             metadata["requested_duration_seconds"] = capture_settings.get(
                 "duration_seconds", capture_settings.get("requested_duration_seconds")
             )
@@ -590,9 +652,11 @@ class StorageService:
             )
         if "status" in values:
             status = values["status"]
-            metadata["final_mission_state"] = (
+            terminal_state = (
                 status if status in {"completed", "cancelled", "failed"} else None
             )
+            metadata["final_mission_state"] = terminal_state
+            metadata["terminal_mission_state"] = terminal_state
         metadata["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
 
     @staticmethod

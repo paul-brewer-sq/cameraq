@@ -1,6 +1,18 @@
 "use strict";
 
-const ui = {};
+const uiElements = {};
+const ui = new Proxy(uiElements, {
+  get(target, property, receiver) {
+    if (typeof property === "string" && !Reflect.has(target, property)) {
+      const elementId = property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+      const error = new Error(`Missing DOM reference ui.${property} (expected #${elementId}).`);
+      error.uiVariable = `ui.${property}`;
+      error.uiElementId = elementId;
+      throw error;
+    }
+    return Reflect.get(target, property, receiver);
+  },
+});
 const state = {
   connected: false,
   pending: new Set(),
@@ -22,6 +34,7 @@ const MISSION_PRESENTATION = {
   active: { label: "Ready", tone: "info" },
   scheduled: { label: "Scheduled", tone: "warning" },
   running: { label: "Capturing", tone: "info" },
+  recovering_camera: { label: "Recovering Camera", tone: "warning" },
   stopping: { label: "Stopping", tone: "info" },
   generating_preview: { label: "Generating Preview", tone: "info" },
   completed: { label: "Completed", tone: "good" },
@@ -30,6 +43,53 @@ const MISSION_PRESENTATION = {
 };
 
 const byId = (id) => document.getElementById(id);
+
+function functionNameFromStack(error, fallback = "browserEvent") {
+  const stack = error?.stack;
+  if (!stack) return fallback;
+  for (const line of String(stack).split("\n").slice(1)) {
+    const match = line.match(/\bat (?:async )?([^\s(]+)/);
+    if (!match) continue;
+    const name = match[1].replace(/^Object\./, "");
+    if (!["get", "reportUiError", "runUiUpdate", "functionNameFromStack"].includes(name)) return name;
+  }
+  return fallback;
+}
+
+function reportUiError(functionName, error) {
+  const normalized = error instanceof Error ? error : new Error(String(error));
+  const selectedFunction = functionName || functionNameFromStack(normalized);
+  console.error(`[cameraQ] UI update error in ${selectedFunction}().`);
+  if (normalized.uiVariable) {
+    console.error(
+      `[cameraQ] Offending variable: ${normalized.uiVariable}; expected DOM element #${normalized.uiElementId}.`
+    );
+  }
+  console.error(normalized.stack || normalized);
+  if (uiElements.notification) {
+    notify(`UI update error in ${selectedFunction}(). See browser console for details.`, true);
+  }
+}
+
+function runUiUpdate(functionName, callback) {
+  try {
+    return callback();
+  } catch (error) {
+    reportUiError(functionName, error);
+    return undefined;
+  }
+}
+
+function bindGlobalErrorReporting() {
+  window.addEventListener("error", (event) => {
+    if (!event.error) return;
+    reportUiError(functionNameFromStack(event.error), event.error);
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const error = event.reason instanceof Error ? event.reason : new Error(String(event.reason));
+    reportUiError(functionNameFromStack(error, "unhandledPromise"), error);
+  });
+}
 
 async function api(path, options = {}) {
   const init = { cache: "no-store", ...options };
@@ -70,7 +130,7 @@ function notify(message, error = false) {
 
 function setPending(name, pending) {
   if (pending) state.pending.add(name); else state.pending.delete(name);
-  updateControls();
+  runUiUpdate("updateControls", updateControls);
 }
 
 function syncPreviewOverlayBounds() {
@@ -228,12 +288,26 @@ function formatApplianceDateTime(value, timezone) {
   return `${months[Number(rawMonth) - 1]} ${Number(rawDay)}, ${year} at ${hour12}:${minute}:${second} ${period} ${timezone || "local time"}`;
 }
 
+function completionReasonLabel(reason) {
+  return {
+    scheduled_duration_reached: "Scheduled duration reached",
+    scheduled_window_expired: "Scheduled window expired",
+    user_cancelled: "Canceled by user",
+    user_stopped: "Stopped early by user",
+    capture_error: "Capture error",
+    service_shutdown: "Service shutdown",
+  }[reason] || (reason ? titleCase(reason) : "—");
+}
+
 function miniState(element, text, tone = "neutral") {
   element.textContent = text;
   element.className = `mini-state ${tone}`;
 }
 
 function missionPresentation(value, job = state.timelapse) {
+  if (value === "completed" && job?.completed_early) {
+    return { label: "Completed Early", tone: job?.preview_video_state === "failed" ? "warning" : "good" };
+  }
   if (value === "completed" && job?.preview_video_state === "failed") {
     return { label: "Completed", tone: "warning" };
   }
@@ -254,7 +328,10 @@ function updateHeaderHealth() {
   const power = powerSummary(state.system?.power_status);
   let text = "Healthy";
   let tone = "good";
-  if (state.camera && !state.camera.available) {
+  if (state.camera?.state === "recovering_camera") {
+    text = "Recovering Camera";
+    tone = "warning";
+  } else if (state.camera && !state.camera.available) {
     text = "Camera Fault";
     tone = "danger";
   } else if (power.tone === "danger") {
@@ -278,10 +355,13 @@ function updateCamera(camera) {
   if (!camera) return;
   state.camera = camera;
   const available = camera.available;
-  const tone = available ? (camera.state === "error" ? "danger" : "good") : "danger";
+  const recovering = camera.state === "recovering_camera";
+  const tone = recovering ? "warning" : available ? (camera.state === "error" ? "danger" : "good") : "danger";
   const resolution = camera.configured_resolution;
   ui.previewResolution.textContent = resolution ? `${resolution.width} × ${resolution.height}` : "—";
-  const cameraBadgeText = !available
+  const cameraBadgeText = recovering
+    ? "Recovering"
+    : !available
     ? "Unavailable"
     : camera.state === "error"
       ? "Camera Fault"
@@ -342,45 +422,84 @@ function updateTimelapse(job) {
   panelTone(ui.capturePanel, presentation.tone);
   panelTone(ui.missionPanel, presentation.tone);
   miniState(ui.missionState, job.state === "not_started" ? "Idle" : presentation.label, presentation.tone);
-  ui.jobProgress.textContent = `${job.frames_captured || 0} / ${job.total_frames || 0}`;
-  ui.jobElapsed.textContent = ["running", "stopping", "generating_preview", "completed"].includes(job.state)
+  const statusCopy = {
+    not_started: ["Idle", "Nothing is running. Use the controls to start a capture."],
+    scheduled: ["Timelapse Scheduled", "The appliance will begin at the selected Raspberry Pi local time."],
+    running: ["Timelapse in Progress", "Capture is running normally. Progress updates automatically."],
+    recovering_camera: [
+      "Camera Timeout Detected",
+      job.recovery_message || `Recovering camera — attempt ${job.recovery_attempt_count || 1} of 3`,
+    ],
+    stopping: ["Stopping Timelapse", "No additional frames will start. Any capture already in progress is finishing safely."],
+    generating_preview: job.completed_early
+      ? ["Finalizing Early Stop", "Saved frames are complete. cameraQ is creating the 1080p review video."]
+      : ["Generating Preview", "Frame capture is complete. cameraQ is creating the 1080p review video."],
+    completed: job.completed_early
+      ? job.preview_video_state === "failed"
+        ? ["Capture Completed Early · Preview Failed", `${job.preview_video_error || "The preview video could not be generated."} Original JPEG frames remain available.`]
+        : ["Capture Completed Early", "The user-stopped capture and its 1080p preview completed successfully."]
+      : job.preview_video_state === "failed"
+        ? ["Capture Complete · Preview Failed", `${job.preview_video_error || "The preview video could not be generated."} Original JPEG frames remain available.`]
+        : ["Capture Complete", "Frame capture and 1080p preview generation completed successfully."],
+    cancelled: job.user_stopped
+      ? ["Capture Stopped · No Frames", job.preview_video_error || "The mission stopped before any usable frames were captured."]
+      : ["Capture Canceled", "The scheduled capture was canceled before it began."],
+    failed: job.partial_preview && job.preview_video_state === "completed"
+      ? ["Mission Ended After Camera Recovery Failed", "Partial preview available. Every successfully captured frame has been preserved."]
+      : job.partial_preview
+        ? ["Mission Ended After Camera Recovery Failed", "Valid frames were preserved. A partial 1080p preview is being prepared for the Library."]
+        : ["Capture Failed", job.failure_message || job.error || "The capture stopped because of an error."],
+  }[job.state] || [titleCase(job.state), "Capture status is updating."];
+  ui.captureStatusTitle.textContent = statusCopy[0];
+  ui.captureStatusCopy.textContent = statusCopy[1];
+  const hasCaptureDetails = job.state !== "not_started";
+  if (uiElements.captureStatusDetails) uiElements.captureStatusDetails.hidden = !hasCaptureDetails;
+  if (hasCaptureDetails && uiElements.captureStatusDetails) {
+    runUiUpdate("updateCaptureDetails", () => updateCaptureDetails(job));
+  } else {
+    state.countdownRefreshRequested = false;
+  }
+  updateControls();
+}
+
+function updateCaptureDetails(job) {
+  const capturedFrames = job.captured_frames ?? job.frames_captured ?? 0;
+  const estimatedFrames = job.estimated_frames ?? job.total_frames ?? 0;
+  ui.jobProgress.textContent = String(capturedFrames);
+  ui.jobEstimatedFrames.textContent = String(estimatedFrames);
+  ui.jobElapsed.textContent = ["running", "recovering_camera", "stopping", "generating_preview", "completed", "cancelled", "failed"].includes(job.state)
     ? formatDuration(job.elapsed_seconds)
     : "—";
   const scheduledZone = job.scheduled_timezone || job.local_timezone;
   ui.jobScheduledStart.textContent = formatApplianceDateTime(job.scheduled_start_at, scheduledZone);
+  ui.jobActualStart.textContent = formatApplianceDateTime(job.actual_start_at || job.started_at, job.local_timezone);
+  ui.jobStopAt.textContent = formatApplianceDateTime(job.stop_at, job.local_timezone);
+  ui.jobCompletedAt.textContent = formatApplianceDateTime(job.actual_completed_at, job.local_timezone);
+  ui.jobRequestedDuration.textContent = formatMissionDuration(Number(job.requested_duration_seconds));
+  ui.jobActualDuration.textContent = job.actual_duration_seconds === null || job.actual_duration_seconds === undefined
+    ? "—"
+    : formatDuration(job.actual_duration_seconds);
+  ui.jobSkippedSlots.textContent = String(job.skipped_capture_slots || 0);
+  ui.jobCompletionReason.textContent = completionReasonLabel(job.completion_reason);
   const offset = job.local_utc_offset ? `, UTC${job.local_utc_offset}` : "";
   ui.jobLocalClock.textContent = `${job.local_timezone || "Local time"}${offset} (Raspberry Pi)`;
   ui.jobRemaining.textContent = formatRemaining(job.remaining_seconds);
   ui.jobEta.textContent = formatTimestamp(job.estimated_completion_at);
   ui.jobLastFrame.textContent = formatTimestamp(job.last_frame_at);
   ui.jobDestination.textContent = job.destination || "—";
-  const percent = job.total_frames ? Math.min(100, job.frames_captured / job.total_frames * 100) : 0;
+  const percent = Math.max(0, Math.min(100, Number(job.progress_percent || 0)));
   ui.jobProgressBar.style.width = `${percent}%`;
-  const statusCopy = {
-    not_started: ["Idle", "Nothing is running. Use the controls to start a capture."],
-    scheduled: ["Timelapse Scheduled", "The appliance will begin at the selected Raspberry Pi local time."],
-    running: ["Timelapse in Progress", "Capture is running normally. Progress updates automatically."],
-    stopping: ["Stopping Timelapse", "The current capture is being stopped safely."],
-    generating_preview: ["Generating Preview", "Frame capture is complete. cameraQ is creating the 1080p review video."],
-    completed: job.preview_video_state === "failed"
-      ? ["Capture Complete · Preview Failed", `${job.preview_video_error || "The preview video could not be generated."} Original JPEG frames remain available.`]
-      : ["Capture Complete", "Frame capture and 1080p preview generation completed successfully."],
-    cancelled: ["Capture Canceled", "The scheduled or running capture was canceled."],
-    failed: ["Capture Failed", job.error || "The capture stopped because of an error."],
-  }[job.state] || [titleCase(job.state), "Capture status is updating."];
-  ui.captureStatusTitle.textContent = statusCopy[0];
-  ui.captureStatusCopy.textContent = statusCopy[1];
-  ui.captureStatusDetails.hidden = job.state === "not_started";
   const serverTime = Date.parse(job.server_time || job.local_time);
   if (Number.isFinite(serverTime)) state.serverClockOffsetMs = serverTime - Date.now();
   if (job.state !== "scheduled") state.countdownRefreshRequested = false;
-  updateScheduledCountdown();
-  updateControls();
+  if (job.state === "scheduled") updateScheduledCountdown();
+  else ui.jobStartsIn.textContent = "—";
 }
 
 function updateScheduledCountdown() {
   const job = state.timelapse;
-  if (job?.state !== "scheduled" || !job.scheduled_start_at) {
+  if (job?.state !== "scheduled") return;
+  if (!job.scheduled_start_at) {
     ui.jobStartsIn.textContent = "—";
     return;
   }
@@ -524,8 +643,12 @@ function updateMissionEstimates() {
     && Number.isInteger(values.minutes) && values.minutes >= 0 && values.minutes <= 59
     && values.duration > 0;
   const validInterval = Number.isFinite(values.interval) && values.interval > 0;
-  const frames = validDuration && validInterval
-    ? Math.max(1, Math.floor((values.duration / values.interval) + 1e-9))
+  const validExposure = Number.isFinite(values.exposure) && values.exposure >= 0;
+  const planningCycle = validInterval && validExposure
+    ? Math.max(values.interval, values.exposure)
+    : null;
+  const frames = validDuration && planningCycle
+    ? Math.max(1, Math.ceil((values.duration / planningCycle) - 1e-9))
     : null;
   const outputRate = Number(state.config?.timelapse?.output_frame_rate || 10);
   ui.estimatedFrames.textContent = frames === null ? "—" : frames.toLocaleString();
@@ -546,7 +669,7 @@ function captureSettingsValidationMessage(values) {
     return "Capture Interval must be greater than zero.";
   } else if (ui.exposureTimeSeconds.value === "" || !Number.isFinite(values.exposure) || values.exposure < 0) {
     return "Exposure Time must be zero or greater.";
-  } else if (Math.floor((values.duration / values.interval) + 1e-9) > 1000000) {
+  } else if (Math.ceil((values.duration / Math.max(values.interval, values.exposure)) - 1e-9) > 1000000) {
     return "Mission settings would capture more than 1,000,000 frames. Increase Capture Interval or shorten Mission Duration.";
   }
   return "";
@@ -581,7 +704,7 @@ function updateControls() {
   const available = Boolean(camera?.available);
   const preview = Boolean(camera?.preview_active);
   const jobScheduled = job?.state === "scheduled";
-  const jobRunning = ["running", "stopping"].includes(job?.state);
+  const jobRunning = ["running", "recovering_camera", "stopping"].includes(job?.state);
   const jobActive = jobScheduled || jobRunning;
   buttonLabel(ui.previewToggle, preview ? "Stop Preview" : "Start Preview");
   ui.previewToggle.classList.toggle("stop-action", preview);
@@ -590,7 +713,9 @@ function updateControls() {
   buttonLabel(ui.timelapseToggle, jobScheduled
     ? "Timelapse Scheduled"
     : jobRunning
-      ? "Timelapse in Progress"
+      ? job?.state === "recovering_camera"
+        ? "Recovering Camera"
+        : "Timelapse in Progress"
       : "Begin Timelapse");
   ui.timelapseToggle.className = "button action-button";
   ui.timelapseToggle.classList.add(
@@ -622,10 +747,10 @@ async function pollFast() {
     const [summary, camera, timelapse] = await Promise.all([
       api("/api/status"), api("/api/camera/status"), api("/api/timelapse/status"),
     ]);
-    ui.versionLabel.textContent = `v${summary.version}`;
-    updateCamera(camera);
-    updateTimelapse(timelapse);
-    updateMission(summary.active_mission);
+    runUiUpdate("pollFast", () => { ui.versionLabel.textContent = `v${summary.version}`; });
+    runUiUpdate("updateCamera", () => updateCamera(camera));
+    runUiUpdate("updateTimelapse", () => updateTimelapse(timelapse));
+    runUiUpdate("updateMission", () => updateMission(summary.active_mission));
   } catch (error) {
     if (state.connected) notify(error.message, true);
   } finally {
@@ -639,8 +764,8 @@ async function pollSlow() {
   slowPolling = true;
   try {
     const [storage, system] = await Promise.all([api("/api/storage/status"), api("/api/system/status")]);
-    updateStorage(storage);
-    updateSystem(system);
+    runUiUpdate("updateStorage", () => updateStorage(storage));
+    runUiUpdate("updateSystem", () => updateSystem(system));
   } catch (error) {
     if (state.connected) notify(error.message, true);
   } finally {
@@ -652,7 +777,10 @@ let logPolling = false;
 async function pollLogs() {
   if (logPolling) return;
   logPolling = true;
-  try { updateLogs(await api("/api/logs?limit=50")); }
+  try {
+    const entries = await api("/api/logs?limit=50");
+    runUiUpdate("updateLogs", () => updateLogs(entries));
+  }
   catch (error) { if (state.connected) notify(error.message, true); }
   finally { logPolling = false; }
 }
@@ -679,7 +807,9 @@ function bindEvents() {
     const operation = previewActive ? "stop" : "start";
     const message = previewActive ? "Preview stopped" : "Preview started";
     action("preview", () => api(`/api/camera/preview/${operation}`, { method: "POST" }), message)
-      .then((camera) => { if (camera) updateCamera(camera); })
+      .then((camera) => {
+        if (camera) runUiUpdate("updateCamera", () => updateCamera(camera));
+      })
       .catch(() => {
         if (!previewActive) {
           ui.previewMessage.textContent = "Preview failed";
@@ -730,17 +860,21 @@ function bindEvents() {
     });
     const message = ui.startMode.value === "scheduled" ? "Time-lapse scheduled" : "Time-lapse started";
     action("timelapse", request, message)
-      .then((job) => { if (job) updateTimelapse(job); })
+      .then((job) => {
+        if (job) runUiUpdate("updateTimelapse", () => updateTimelapse(job));
+      })
       .catch(() => {});
   });
   ui.timelapseStop.addEventListener("click", () => {
     const scheduled = state.timelapse?.state === "scheduled";
-    if (!scheduled && !["running", "stopping"].includes(state.timelapse?.state)) return;
+    if (!scheduled && !["running", "recovering_camera", "stopping"].includes(state.timelapse?.state)) return;
     action(
       "timelapse",
       () => api("/api/timelapse/stop", { method: "POST" }),
       scheduled ? "Scheduled time-lapse canceled" : "Time-lapse stop requested",
-    ).then((job) => { if (job) updateTimelapse(job); }).catch(() => {});
+    ).then((job) => {
+      if (job) runUiUpdate("updateTimelapse", () => updateTimelapse(job));
+    }).catch(() => {});
   });
 
   ui.timelapseForm.addEventListener("submit", (event) => {
@@ -752,7 +886,9 @@ function bindEvents() {
       duration_hours: values.hours,
       duration_minutes: values.minutes,
       exposure_time_seconds: values.exposure,
-    } }), "Capture settings saved").then(populateConfig).catch(() => {});
+    } }), "Capture settings saved").then((config) => {
+      runUiUpdate("populateConfig", () => populateConfig(config));
+    }).catch(() => {});
   });
   ui.startMode.addEventListener("change", () => {
     ui.scheduledStartLabel.hidden = ui.startMode.value !== "scheduled";
@@ -767,21 +903,27 @@ function bindEvents() {
 }
 
 async function initialize() {
+  bindGlobalErrorReporting();
   for (const element of document.querySelectorAll("[id]")) {
     ui[element.id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = element;
   }
-  bindEvents();
-  bindPreviewOverlayControls();
-  updateControls();
+  try {
+    bindEvents();
+    bindPreviewOverlayControls();
+  } catch (error) {
+    reportUiError("initialize", error);
+    return;
+  }
+  runUiUpdate("updateControls", updateControls);
   try {
     const config = await api("/api/config");
-    populateConfig(config);
+    runUiUpdate("populateConfig", () => populateConfig(config));
     await Promise.all([pollFast(), pollSlow(), pollLogs()]);
   } catch (error) {
     notify(error.message, true);
   }
   setInterval(pollFast, 1500);
-  setInterval(updateScheduledCountdown, 1000);
+  setInterval(() => runUiUpdate("updateScheduledCountdown", updateScheduledCountdown), 1000);
   setInterval(pollLogs, 2000);
   setInterval(pollSlow, 5000);
 }

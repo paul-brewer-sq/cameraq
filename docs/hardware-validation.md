@@ -1,5 +1,25 @@
 # cameraQ v0.1 Hardware Validation
 
+## 2026-08-03 graceful-stop mock/ffmpeg validation
+
+- Ran the Flask API with the mock camera, browser preview active, temporary mission
+  storage, and the installed real FFmpeg 7.1.5 runtime.
+- Stopped a 50-frame planned mission after three committed JPEGs. The Stop response
+  reported `stopping`; an immediate repeated Stop observed the already-advanced
+  `generating_preview` state and did not create another queue entry.
+- The mission completed with three retained frame files,
+  `completion_reason=user_stopped`, `user_stopped=true`, `completed_early=true`, an
+  actual completion timestamp, and `preview_video_state=completed`.
+- Real ffmpeg produced a valid 47,330-byte `preview_1080p.mp4`; `/api/media` exposed it
+  as `Timelapse Preview · Stopped Early` with the early-completion fields.
+- Preview remained active, the encoder enqueue wrapper observed exactly one enqueue for
+  the stopped mission, and a subsequent three-frame mission completed naturally with a
+  second distinct one-time encode. The camera returned to `previewing` with
+  `timelapse_active=false`.
+- Physical-camera validation should still confirm a Stop during a long IMX477 exposure
+  and filesystem write. The automated blocked-capture test covers the synchronization
+  and no-abort contract independently of hardware.
+
 ## Environment
 
 - Date: 2026-07-14

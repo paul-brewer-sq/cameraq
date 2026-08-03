@@ -151,6 +151,7 @@ function updateTimelapse(job) {
     not_started: ["Idle", "neutral"],
     scheduled: ["Scheduled", "warning"],
     running: ["Running", "info"],
+    recovering_camera: ["Recovering Camera", "warning"],
     stopping: ["Stopping", "info"],
     completed: ["Completed", "good"],
     cancelled: ["Canceled", "neutral"],
@@ -163,7 +164,7 @@ function updateTimelapse(job) {
 }
 
 function updateControls() {
-  const locked = ["scheduled", "running", "stopping"].includes(state.timelapse?.state);
+  const locked = ["scheduled", "running", "recovering_camera", "stopping"].includes(state.timelapse?.state);
   const pending = state.pending.size > 0;
   ui.settingsLockMessage.hidden = !locked;
   for (const form of [ui.imageForm, ui.orientationForm]) {

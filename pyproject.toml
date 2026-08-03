@@ -18,7 +18,7 @@ dependencies = [
 dev = ["pytest>=8.3,<9"]
 
 [project.scripts]
-cameraq = "cameraq.__main__:main"
+cameraq = "cameraq.cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -28,4 +28,4 @@ cameraq = ["static/*", "templates/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-
+pythonpath = ["src"]

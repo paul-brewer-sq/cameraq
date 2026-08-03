@@ -5,6 +5,7 @@ import json
 import pytest
 
 from cameraq.config import (
+    AppConfig,
     ImageConfig,
     TimelapseConfig,
     calculate_frame_count,
@@ -16,6 +17,19 @@ from cameraq.errors import ConfigurationError
 
 def test_default_capture_jpeg_quality_is_maximum() -> None:
     assert ImageConfig().jpeg_quality == 100
+
+
+def test_reliability_policy_is_configurable_and_validated(config_data) -> None:
+    config_data["reliability"]["watchdog_grace_seconds"] = 12
+    config_data["reliability"]["max_recovery_attempts"] = 3
+
+    configured = AppConfig.from_dict(config_data)
+
+    assert configured.reliability.watchdog_grace_seconds == 12
+    assert configured.reliability.max_recovery_attempts == 3
+    config_data["reliability"]["max_recovery_attempts"] = 0
+    with pytest.raises(ConfigurationError, match="max_recovery_attempts"):
+        AppConfig.from_dict(config_data)
 
 
 def test_configuration_update_is_validated_and_persisted(config_service) -> None:
@@ -65,7 +79,7 @@ def test_mission_duration_components_convert_to_seconds() -> None:
 
 @pytest.mark.parametrize(
     ("duration", "interval", "expected"),
-    [(2400, 20, 120), (60, 60, 1), (61, 20, 3), (10, 30, 1)],
+    [(2400, 20, 120), (60, 60, 1), (61, 20, 4), (10, 30, 1)],
 )
 def test_frame_count_is_calculated_without_exceeding_duration(
     duration, interval, expected
@@ -73,7 +87,7 @@ def test_frame_count_is_calculated_without_exceeding_duration(
     frames = calculate_frame_count(duration, interval)
 
     assert frames == expected
-    assert (frames - 1) * interval <= duration
+    assert (frames - 1) * interval < duration
 
 
 def test_duration_validation_rejects_zero_and_invalid_minutes() -> None:

@@ -1,0 +1,159 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const projectRoot = path.resolve(__dirname, "..");
+const appSource = fs.readFileSync(
+  path.join(projectRoot, "src/cameraq/static/app.js"),
+  "utf8",
+);
+const uiNames = [...new Set([
+  ...[...appSource.matchAll(/\bui\.([A-Za-z_][\w$]*)/g)].map((match) => match[1]),
+  ...[...appSource.matchAll(/\buiElements\.([A-Za-z_][\w$]*)/g)].map((match) => match[1]),
+])];
+
+function makeElement() {
+  return {
+    textContent: "",
+    className: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "1",
+    clientWidth: 640,
+    clientHeight: 360,
+    scrollHeight: 0,
+    scrollTop: 0,
+    style: {},
+    dataset: {},
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+    },
+    addEventListener() {},
+    append() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    removeAttribute() {},
+    replaceChildren() {},
+    setAttribute() {},
+  };
+}
+
+function exerciseTimelapseStates(jobs, omittedUiNames = []) {
+  const consoleErrors = [];
+  const context = vm.createContext({
+    __jobs: jobs,
+    __makeElement: makeElement,
+    __omittedUiNames: omittedUiNames,
+    __uiNames: uiNames,
+    clearTimeout() {},
+    console: {
+      error(...values) {
+        consoleErrors.push(values.map(String).join(" "));
+      },
+    },
+    document: {
+      addEventListener() {},
+      getElementById() { return null; },
+      querySelectorAll() { return []; },
+    },
+    fetch() {
+      throw new Error("fetch is not used by the UI state regression test");
+    },
+    requestAnimationFrame() {},
+    setInterval() {},
+    setTimeout() { return 1; },
+    window: {
+      addEventListener() {},
+    },
+  });
+  vm.runInContext(
+    `${appSource}
+for (const name of __uiNames) {
+  if (!__omittedUiNames.includes(name)) ui[name] = __makeElement(name);
+}
+state.camera = { available: true, preview_active: false };
+for (const job of __jobs) updateTimelapse(job);
+globalThis.__toast = uiElements.notification?.textContent || "";
+`,
+    context,
+    { filename: "app.js" },
+  );
+  return { consoleErrors, toast: context.__toast };
+}
+
+function job(state, overrides = {}) {
+  return {
+    state,
+    captured_frames: 3,
+    estimated_frames: 10,
+    elapsed_seconds: 12,
+    remaining_seconds: 48,
+    progress_percent: 30,
+    requested_duration_seconds: 60,
+    actual_duration_seconds: null,
+    local_timezone: "America/New_York",
+    scheduled_start_at: new Date(Date.now() + 60_000).toISOString(),
+    ...overrides,
+  };
+}
+
+test("Idle does not touch capture-detail elements from a newer template", () => {
+  const result = exerciseTimelapseStates(
+    [job("not_started")],
+    [
+      "jobActualDuration",
+      "jobActualStart",
+      "jobCompletedAt",
+      "jobCompletionReason",
+      "jobEstimatedFrames",
+      "jobRequestedDuration",
+      "jobSkippedSlots",
+      "jobStopAt",
+    ],
+  );
+
+  assert.deepEqual(result.consoleErrors, []);
+  assert.equal(result.toast, "");
+});
+
+test("all mission presentation states update without JavaScript exceptions", () => {
+  const result = exerciseTimelapseStates([
+    job("not_started"),
+    job("scheduled"),
+    job("running"),
+    job("recovering_camera"),
+    job("stopping"),
+    job("generating_preview"),
+    job("completed", { actual_duration_seconds: 55 }),
+    job("cancelled", { actual_duration_seconds: 20 }),
+    job("failed", { failure_message: "Camera fault" }),
+  ]);
+
+  assert.deepEqual(result.consoleErrors, []);
+  assert.equal(result.toast, "");
+});
+
+test("missing DOM diagnostics name the function, variable, element, and stack", () => {
+  const result = exerciseTimelapseStates(
+    [job("scheduled")],
+    ["jobEstimatedFrames"],
+  );
+  const diagnostics = result.consoleErrors.join("\n");
+
+  assert.match(diagnostics, /UI update error in updateCaptureDetails\(\)/);
+  assert.match(diagnostics, /Offending variable: ui\.jobEstimatedFrames/);
+  assert.match(diagnostics, /expected DOM element #job-estimated-frames/);
+  assert.match(diagnostics, /updateCaptureDetails/);
+  assert.equal(
+    result.toast,
+    "UI update error in updateCaptureDetails(). See browser console for details.",
+  );
+  assert.doesNotMatch(result.toast, /\bat\b|Error:|app\.js:/);
+});

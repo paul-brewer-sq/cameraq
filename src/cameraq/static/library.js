@@ -178,7 +178,9 @@ function render(items) {
     heading.append(captured);
     const mediaType = document.createElement("span");
     mediaType.className = "media-type-badge";
-    mediaType.textContent = isVideo ? "Video" : "Still";
+    mediaType.textContent = isVideo
+      ? item.partial_preview ? "Partial Video" : "Video"
+      : "Still";
     header.append(heading, mediaType);
 
     const thumbnailFrame = document.createElement("div");
@@ -219,7 +221,9 @@ function render(items) {
     details.className = "capture-metadata";
     if (isVideo) {
       details.append(
-        detail("Media type", "Timelapse video"),
+        detail("Media type", item.partial_preview ? "Partial timelapse video" : "Timelapse video"),
+        ...(item.partial_preview ? [detail("Mission outcome", "Failed · valid frames preserved")] : []),
+        ...(item.completed_early ? [detail("Mission outcome", "Completed early · stopped by user")] : []),
         detail("Created", timestamp.spoken),
         detail("Resolution", `${item.resolution.width} × ${item.resolution.height}`),
         detail("File size", formatBytes(item.size_bytes)),

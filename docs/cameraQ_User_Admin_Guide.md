@@ -176,6 +176,13 @@ The mission creates JPEGs in `data/missions/<timestamp>_timelapse/images/`, then
 **Generating Preview** while it creates `preview_1080p.mp4`. Wait for **Completed**, open
 the Media Library, and play or download the video there.
 
+If a capture fails or exceeds its exposure-aware deadline, the mission changes to
+**Recovering Camera**. cameraQ replaces the isolated Picamera2/libcamera worker,
+reapplies the current configuration and exposure, and retries the missed frame up to
+three times. A successful recovery returns to **Capturing**. Exhausted recovery leaves
+the mission **Failed**, preserves every committed JPEG, and creates a visibly labeled
+partial preview when at least one frame exists.
+
 ## 3. Networking
 
 cameraQ has two supported Wi-Fi modes. Only one owns `wlan0` at a time.
@@ -314,7 +321,7 @@ mission, and time-lapse state. An action from one browser affects all connected 
 | Time Lapse Scheduled / In Progress | Status-only primary button during an active job | Monitor the Capture Settings panel | It is intentionally not another start button |
 | Generating Preview | Confirms frame capture is complete while ffmpeg creates the review MP4 | Another capture may start; cameraQ pauses encoding while the camera is active |
 | Cancel Scheduled Mission | Cancels before the first frame | Select once and wait for Canceled state | Canceled mission metadata remains on disk |
-| Stop Time Lapse | Requests a clean stop | Select once; wait through Stopping to Canceled | Frames already captured remain on disk |
+| Stop Time Lapse | Requests a clean early completion | Select once; wait through Stopping and video generation to Completed Early | An in-progress frame may finish; saved frames remain on disk |
 | New Mission | Appears after Completed, Canceled, or Failed to return to a ready state | Select before planning another mission | It creates a manual mission record; v0.1 still/time-lapse actions create their own capture mission folders |
 
 ### 4.3 Camera panel
@@ -551,7 +558,11 @@ Each selection creates a dedicated timestamped `still-capture` mission with one
 9. The browser may be closed; capture continues on the Raspberry Pi.
 10. Return later and confirm Completed plus the expected frame count.
 
-To stop early, select **Stop Time Lapse** once. Wait for Canceled; already saved frames are retained.
+To stop early, select **Stop Time Lapse** once. No new exposure starts, but an exposure
+or file write already underway is allowed to finish. Wait through **Stopping** and
+**Generating Preview** to **Completed Early**. cameraQ retains the saved frames, records
+the actual stop/count, and adds the generated MP4 to the Library. If no usable frame was
+captured, the mission instead shows **Canceled** with an explicit no-video condition.
 
 ### 5.4 Scheduled time-lapse workflow
 
@@ -587,7 +598,8 @@ data/missions/<mission-id>/
 
 `mission.json` records requested and actual timing, capture settings, camera/image/orientation
 settings, frame count, frame-capture completion, preview processing state/path/timestamps,
-status, destination, and errors.
+structured capture failures, recovery attempts/timestamps, last successful frame,
+terminal failure code/reason, partial-preview state, status, destination, and errors.
 
 ### 5.6 Downloading media
 
@@ -672,7 +684,7 @@ Stop Preview when it is not needed during a long capture, especially in a hot en
   or guarantee completion when the warning is clear.
 - Archive completed missions regularly. A full filesystem can fail captures and disrupt other
   services.
-- Time-lapse missions retain completed frames after cancellation or failure.
+- Time-lapse missions retain completed frames after an early stop, cancellation, or failure.
 
 ### 6.5 Shutdown procedure
 
@@ -1118,6 +1130,10 @@ cameraQ keeps the mission **Completed** as a successful frame capture and shows 
 warning. All JPEG frames remain available. The error is stored in `mission.json` and the
 application log. Interrupted encoding is not automatically retried after restart, and a
 valid already-finished MP4 is never overwritten unnecessarily.
+
+A failed capture mission is different: it remains **Failed** even when its partial
+preview succeeds. Partial preview generation resumes after an application restart and
+the Library labels the artifact **Partial Video**.
 
 ### Can I close the browser during a capture?
 
