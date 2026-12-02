@@ -1538,12 +1538,15 @@ class CaptureService:
                 source_command,
                 mission_id,
             )
-            return self._exposure_status(
+            result = self._exposure_status(
                 metadata,
                 changed=True,
                 old_exposure_time_seconds=previous,
                 changed_at=changed_at,
             )
+            if overriding_adaptive:
+                result["overrode_adaptive"] = True
+            return result
 
     def _skip_missed_slots_locked(self, settings: TimelapseConfig) -> None:
         origin = self._slot_origin_monotonic

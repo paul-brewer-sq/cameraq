@@ -97,7 +97,11 @@ def _display_exposure(value: Any) -> str:
         selected = float(value)
     except (TypeError, ValueError):
         return "Unknown"
-    return "Auto" if selected == 0 else f"{selected:.1f} s"
+    if selected == 0:
+        return "Auto"
+    if selected < 0.1:
+        return f"{selected:.4g} s"
+    return f"{selected:.1f} s"
 
 
 def _mission_label(data: dict[str, Any]) -> str:
@@ -150,10 +154,11 @@ def exposure(arguments: argparse.Namespace) -> int:
         print(_display_exposure(data.get("exposure_time_seconds")))
     else:
         print("Exposure changed:\n")
-        print(
-            f"{_display_exposure(data.get('old_exposure_time_seconds'))}"
-            f" -> {_display_exposure(data.get('exposure_time_seconds'))}"
+        before = (
+            "Adaptive" if data.get("overrode_adaptive")
+            else _display_exposure(data.get("old_exposure_time_seconds"))
         )
+        print(f"{before} -> {_display_exposure(data.get('exposure_time_seconds'))}")
     print(f"\nMission: {_mission_label(data)}")
     return 0
 
