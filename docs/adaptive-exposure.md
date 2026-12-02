@@ -1,6 +1,6 @@
 # Adaptive Exposure V1
 
-On Control, choose **Auto** to ramp exposure during a time-lapse, or **Fixed** and enter seconds to hold a value. Auto still captures use the camera's native automatic exposure. In an adaptive time-lapse Capture Status shows the exposure reported for the latest completed frame. Choose an interval of at least 1 second. Longer intervals allow longer night exposures. Saving Auto keeps the numeric default at zero, so the existing config stays compatible.
+Adaptive Exposure V1 is experimental. On Control, choose **Auto** to ramp exposure during a time-lapse, or **Fixed** and enter seconds to hold a value. Auto still captures use the camera's native automatic exposure. In an adaptive time-lapse Capture Status shows the exposure reported for the latest completed frame. Choose an interval of at least 1 second. Longer intervals allow longer night exposures. Saving Auto keeps the numeric default at zero, so the existing config stays compatible.
 
 API callers can opt into adaptive capture with `"adaptive_exposure": true` in `POST /api/timelapse/start`. Omit the flag to retain the existing API behavior, including native camera auto at numeric zero. Adaptive requests accept zero or omitted exposure. The opt-in survives a persisted scheduled start. Running captures retain the existing restart behavior.
 

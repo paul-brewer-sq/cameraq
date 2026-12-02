@@ -2,11 +2,12 @@
 
 cameraQ is an open-source Raspberry Pi imaging appliance for field photography, time-lapse, astronomy, wildlife, and future UAV applications. A Python backend owns the camera, capture jobs, mission storage, configuration, system monitoring, and logs. The browser is its control surface.
 
-cameraQ v0.1 provides:
+CameraQ capabilities include:
 
 - Browser-based MJPEG preview with a backend-driven stateful control
 - Optional browser-only Rule of Thirds preview overlay
-- JPEG still capture with automatic or manual exposure from the shared Exposure Time setting
+- JPEG still capture with native automatic exposure or a fixed shutter time
+- Experimental [Adaptive Exposure V1](docs/adaptive-exposure.md) for gradual shutter changes during time-lapse
 - Nonblocking, interruptible time-lapse capture with duration-based planning, manual exposure, scheduled local-time start, countdown, remaining time, and ETA
 - Automatic asynchronous 1080p H.264 preview-video generation after a successful time-lapse
 - Image and orientation settings shared by preview and saved media
@@ -15,6 +16,10 @@ cameraQ v0.1 provides:
 - Storage, Raspberry Pi system, power, and throttling status
 - Persistent application logs and a bounded browser log view
 - Explicit mock-camera mode for development without hardware
+
+## December 2026 Maine field release
+
+See the [field release notes](docs/maine-field-release.md) for the tagged revision, tested behaviors, field access, startup caveat, and rollback instructions.
 
 ## Platform
 
@@ -199,38 +204,25 @@ remain available.
 
 ## Time-Lapse Workflow
 
-Control’s **Auto** mode uses [Adaptive Exposure V1](docs/adaptive-exposure.md) for time-lapse. **Fixed** keeps a manual shutter time, and Auto stills use native camera metering.
+Select **Auto** for experimental [Adaptive Exposure V1](docs/adaptive-exposure.md)
+or **Fixed** to enter a shutter time in seconds. Auto time-lapse requires an interval
+of at least 1 second. Fixed time-lapse requires the interval to be at least as long
+as the exposure. Set a positive duration in whole hours and minutes on Control.
+API callers can continue to use numeric zero for native auto and opt into
+adaptive time-lapse explicitly. Auto stills use native camera metering.
+A fixed still temporarily applies the selected exposure and restores auto afterward.
+The Rule of Thirds overlay is browser-only.
 
-The primary Capture Settings inputs are Capture Interval in seconds, Exposure Time in
-seconds, and Mission Duration as whole hours and minutes. `0` exposure keeps automatic
-exposure; a positive value applies manual exposure for the time-lapse and automatic
-exposure is restored afterward. For time-lapse, Capture Interval must be greater than
-zero and greater than or equal to Exposure Time. Mission Duration must be greater than
-zero, with minutes between 0 and 59. The interval/exposure relationship is checked when a
-time-lapse begins; settings can still be saved with a longer exposure for use by Capture Still.
+The backend estimates capture opportunities using the greater of the interval and
+the fixed shutter time as the planning cycle. It counts the initial opportunity
+and subsequent slots strictly before the stop boundary. For example, a 40-minute
+window at a 20-second interval has 120 nominal opportunities. Slow capture or
+recovery can skip slots without extending the window. A frame that already started
+can finish saving after the deadline. The planning rate defaults to 10 fps. The
+automatic review MP4 uses 30 fps.
 
-Capture Still also uses the displayed Exposure Time. Zero retains the existing automatic-exposure
-path. A positive value temporarily applies manual exposure for that still; cameraQ restores
-automatic exposure immediately afterward so an active preview returns to normal. The Rule of
-Thirds aid is a CSS/browser overlay over the displayed preview and is never written into preview
-JPEG data, stills, or time-lapse frames.
-
-Frame count is derived by the backend:
-
-```text
-calculated frames = max(1, floor(requested duration seconds / capture interval seconds))
-```
-
-cameraQ captures the first frame immediately and spaces later frames by the interval.
-The floor rule prevents the final scheduled frame from falling after the requested
-window. For example, 40 minutes at 20 seconds produces 120 frames; the last frame is
-scheduled at 39 minutes 40 seconds. The UI updates the calculated count and requested
-mission duration live. It also estimates rendered duration using the configured planning
-rate (10 fps by default). This planning value is retained for compatibility; the
-automatic review MP4 uses a fixed 30 fps.
-
-After the final requested frame is saved, cameraQ marks frame capture complete and
-transitions the mission to `generating_preview`. One background worker runs ffmpeg with
+When capture completes, a mission with saved frames transitions to
+`generating_preview`. One background worker runs ffmpeg with
 the mission's `images/` directory as its working directory and creates
 `images/preview_1080p.mp4`. Source JPEGs are never modified, moved, or deleted. The
 preview is fixed at 1920 × 1080, H.264/yuv420p, with the full source frame scaled and
