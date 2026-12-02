@@ -124,8 +124,13 @@ def exposure(arguments: argparse.Namespace) -> int:
             return _report_error(error)
         print("Current exposure:\n")
         mode = "Auto" if data.get("mode") == "auto" else "Manual"
+        if data.get("adaptive_exposure"):
+            mode = "Adaptive"
         print(f"Mode: {mode}")
-        if mode == "Manual":
+        if mode == "Adaptive":
+            actual = data.get("actual_exposure_seconds")
+            print(f"Exposure: {actual:.4g} s" if actual else "Exposure: Unavailable")
+        elif mode == "Manual":
             print(f"Exposure: {_display_exposure(data.get('exposure_time_seconds'))}")
         print(f"Mission: {_mission_label(data)}")
         return 0

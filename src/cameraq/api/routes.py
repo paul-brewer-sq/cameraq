@@ -199,6 +199,7 @@ def timelapse_start():
         data,
         {
             "mission_name",
+            "adaptive_exposure",
             "interval_seconds",
             "duration_hours",
             "duration_minutes",
@@ -210,6 +211,7 @@ def timelapse_start():
     )
     status = services().capture.start_timelapse(
         mission_name=data.get("mission_name"),
+        adaptive_exposure=data.get("adaptive_exposure", False),
         interval_seconds=data.get("interval_seconds"),
         duration_hours=data.get("duration_hours"),
         duration_minutes=data.get("duration_minutes"),

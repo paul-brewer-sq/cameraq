@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -8,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from cameraq.camera.service import CameraService
+from cameraq.capture.adaptive_exposure import AdaptiveExposure, MIN_INTERVAL_SECONDS
 from cameraq.capture.preview_video import PreviewVideoService
 from cameraq.config import (
     ConfigService,
@@ -100,6 +102,8 @@ class CaptureService:
             "interval_seconds": None,
             "exposure_time_seconds": None,
             "exposure_changes": [],
+            "adaptive_exposure": False,
+            "actual_exposure_seconds": None,
             "requested_duration_seconds": None,
             "requested_duration_hours": None,
             "requested_duration_minutes": None,
@@ -429,6 +433,7 @@ class CaptureService:
         result = self._idle_status()
         result.update(
             state=state,
+            adaptive_exposure=bool(mission.get("adaptive_exposure")),
             mission_id=mission.get("mission_id"),
             frames_captured=frames,
             captured_frames=frames,
@@ -779,6 +784,7 @@ class CaptureService:
         *,
         timelapse: bool,
         exposure_time_seconds: float = 0.0,
+        adaptive: bool = False,
     ) -> dict[str, Any]:
         timeout_seconds = self._capture_timeout_seconds(exposure_time_seconds)
         policy = self._config.get().reliability
@@ -792,6 +798,7 @@ class CaptureService:
                 timelapse=timelapse,
                 exposure_time_seconds=exposure_time_seconds,
                 timeout_seconds=timeout_seconds,
+                adaptive=adaptive,
             )
         except (_CaptureCancelled, _MissionDurationReached):
             raise
@@ -901,6 +908,7 @@ class CaptureService:
                     timelapse=timelapse,
                     exposure_time_seconds=exposure_time_seconds,
                     timeout_seconds=timeout_seconds,
+                    adaptive=adaptive,
                 )
             except (_CaptureCancelled, _MissionDurationReached):
                 raise
@@ -960,6 +968,7 @@ class CaptureService:
         timelapse: bool,
         exposure_time_seconds: float,
         timeout_seconds: float,
+        adaptive: bool,
     ) -> dict[str, Any]:
         if timelapse:
             with self._lock:
@@ -976,11 +985,12 @@ class CaptureService:
                 raise
         self._capture_operation_started(timeout_seconds)
         try:
-            self._camera.capture_file(
+            actual_exposure = self._camera.capture_file(
                 temporary,
                 timelapse=timelapse,
                 exposure_time_seconds=exposure_time_seconds,
                 timeout_seconds=timeout_seconds,
+                adaptive=adaptive,
             )
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise CameraQError("capture_failed", "Camera produced an empty image.", 500)
@@ -1003,6 +1013,7 @@ class CaptureService:
             "path": self._storage.display_path(final_path),
             "captured_at": captured_at,
             "frame_number": sequence,
+            **({"actual_exposure_seconds": actual_exposure} if adaptive else {}),
         }
 
     def _record_capture_failure(
@@ -1088,6 +1099,7 @@ class CaptureService:
         frame_count: Any = None,
         exposure_time_seconds: Any = None,
         scheduled_start_at: Any = None,
+        adaptive_exposure: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._status["state"] in self.ACTIVE_STATES:
@@ -1096,14 +1108,18 @@ class CaptureService:
                     "A time-lapse mission is already scheduled or running.",
                 )
 
+            if not isinstance(adaptive_exposure, bool):
+                raise CameraQError("invalid_exposure_mode", "adaptive_exposure must be a boolean.", 400)
             defaults = self._config.get().timelapse
             settings_values: dict[str, Any] = {
                 "interval_seconds": defaults.interval_seconds
                 if interval_seconds is None
                 else interval_seconds,
-                "exposure_time_seconds": defaults.exposure_time_seconds
-                if exposure_time_seconds is None
-                else exposure_time_seconds,
+                "exposure_time_seconds": (
+                    0 if adaptive_exposure and exposure_time_seconds is None
+                    else defaults.exposure_time_seconds if exposure_time_seconds is None
+                    else exposure_time_seconds
+                ),
                 "output_frame_rate": defaults.output_frame_rate,
             }
             if duration_hours is not None or duration_minutes is not None:
@@ -1123,12 +1139,25 @@ class CaptureService:
                 settings.interval_seconds,
                 settings.exposure_time_seconds,
             )
+            if adaptive_exposure:
+                if settings.exposure_time_seconds != 0 or settings.interval_seconds < MIN_INTERVAL_SECONDS:
+                    raise CameraQError(
+                        "invalid_exposure_mode",
+                        "Adaptive exposure requires exposure time zero and an interval of at least 1 second.",
+                        400,
+                    )
+                try:
+                    self._adaptive_controller(settings)
+                except ValueError as exc:
+                    raise CameraQError("invalid_exposure_mode", str(exc), 400) from exc
             scheduled = self._parse_scheduled_start(scheduled_start_at, require_future=True)
             mission = self._create_mission(
                 mission_name if mission_name is not None else "timelapse",
                 mission_type="timelapse",
                 timelapse_settings=settings,
             )
+            if adaptive_exposure:
+                mission = self._storage.update_active(adaptive_exposure=True)
             self._stop_event.clear()
             self._schedule_wake.clear()
             self._ended_monotonic = None
@@ -1431,6 +1460,9 @@ class CaptureService:
         exposure = float(metadata.get("exposure_time_seconds", 0.0) or 0.0)
         result: dict[str, Any] = {
             "mode": "auto" if exposure == 0 else "manual",
+            **({"adaptive_exposure": True,
+                "actual_exposure_seconds": self._status["actual_exposure_seconds"]}
+               if metadata.get("adaptive_exposure") else {}),
             "exposure_time_seconds": exposure,
             "mission_id": metadata.get("mission_id"),
             "mission_name": metadata.get("name") or metadata.get("mission_id"),
@@ -1469,13 +1501,14 @@ class CaptureService:
             current = self._storage.active()
             if current is None or current.get("mission_id") != mission_id:
                 raise StateConflictError("no_active_mission", "No active mission.")
-            if selected == previous:
+            if selected == previous and not self._status["adaptive_exposure"]:
                 return self._exposure_status(
                     current,
                     changed=False,
                     old_exposure_time_seconds=previous,
                 )
 
+            overriding_adaptive = self._status["adaptive_exposure"]
             changed_at = self._now_iso()
             capture_settings = dict(current.get("capture_settings") or {})
             capture_settings["exposure_time_seconds"] = selected
@@ -1486,13 +1519,16 @@ class CaptureService:
                     "old": self._exposure_history_value(previous),
                     "new": self._exposure_history_value(selected),
                     "command": source_command,
+                    **({"overrode_adaptive": True} if overriding_adaptive else {}),
                 }
             )
             metadata = self._storage.update_active(
                 exposure_time_seconds=selected,
                 capture_settings=capture_settings,
                 exposure_changes=exposure_changes,
+                **({"adaptive_exposure": False} if overriding_adaptive else {}),
             )
+            self._status["adaptive_exposure"] = False
             self._status["exposure_time_seconds"] = selected
             self._status["exposure_changes"] = exposure_changes
             self._logger.info(
@@ -1691,6 +1727,34 @@ class CaptureService:
             )
         return True
 
+    def _adaptive_controller(self, settings: TimelapseConfig) -> AdaptiveExposure:
+        limits = self._camera.status().get("exposure_limits_seconds")
+        return AdaptiveExposure(settings.interval_seconds, limits)
+
+    def _record_adaptive_frame(
+        self, controller: AdaptiveExposure, result: dict[str, Any]
+    ) -> None:
+        image_path = self._config.project_root / result["path"]
+        actual = result["actual_exposure_seconds"]
+        try:
+            reading = controller.observe(image_path, actual)
+            with self._lock:
+                active = self._status["adaptive_exposure"]
+                if active:
+                    self._status["actual_exposure_seconds"] = actual
+            row = {
+                "timestamp": result["captured_at"],
+                "frame_number": result["frame_number"],
+                "controller_active": active,
+                **reading,
+            }
+            with (image_path.parent.parent / "logs" / "adaptive-exposure.jsonl").open(
+                "a", encoding="utf-8"
+            ) as telemetry:
+                telemetry.write(json.dumps(row, separators=(",", ":")) + "\n")
+        except (OSError, ValueError) as exc:
+            self._logger.warning("Adaptive exposure telemetry or metering failed: %s", exc)
+
     def _run_timelapse(
         self,
         settings: TimelapseConfig,
@@ -1704,6 +1768,10 @@ class CaptureService:
         failure_code: str | None = None
         failure_message: str | None = None
         try:
+            with self._lock:
+                controller = (
+                    self._adaptive_controller(settings) if self._status["adaptive_exposure"] else None
+                )
             while True:
                 with self._lock:
                     self._ensure_frame_may_start_locked(0.0)
@@ -1719,8 +1787,9 @@ class CaptureService:
                         self._status.get("next_capture_slot_index", 0) or 0
                     )
                     target = origin + slot_index * settings.interval_seconds
-                    planned_exposure = float(
-                        self._status["exposure_time_seconds"]
+                    planned_exposure = (
+                        controller.next_exposure if controller and self._status["adaptive_exposure"]
+                        else float(self._status["exposure_time_seconds"])
                     )
                 capture_timeout = self._capture_timeout_seconds(planned_exposure)
                 self._set_expected_progress_deadline(target, capture_timeout)
@@ -1732,8 +1801,10 @@ class CaptureService:
                     raise _CaptureCancelled()
 
                 with self._lock:
-                    frame_exposure = float(
-                        self._status["exposure_time_seconds"]
+                    adaptive_frame = controller is not None and self._status["adaptive_exposure"]
+                    frame_exposure = (
+                        controller.next_exposure if adaptive_frame
+                        else float(self._status["exposure_time_seconds"])
                     )
                     self._ensure_frame_may_start_locked(frame_exposure)
                     if self._monotonic() + 1e-9 < target:
@@ -1749,7 +1820,10 @@ class CaptureService:
                 result = self._capture_frame(
                     timelapse=True,
                     exposure_time_seconds=frame_exposure,
+                    adaptive=adaptive_frame,
                 )
+                if adaptive_frame:
+                    self._record_adaptive_frame(controller, result)
                 with self._lock:
                     self._status["frames_captured"] = result["frame_number"]
                     self._status["captured_frames"] = result["frame_number"]

@@ -226,6 +226,9 @@ class IsolatedCameraBackend:
             timeout_seconds=timeout_seconds,
         )
 
+    def capture_adaptive_file(self, path: Path, timeout_seconds: float) -> float | None:
+        return self._request("capture_adaptive_file", path, timeout_seconds=timeout_seconds)
+
     def set_exposure(self, exposure_time_seconds: float) -> None:
         self._request(
             "set_exposure",

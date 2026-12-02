@@ -465,6 +465,14 @@ function updateTimelapse(job) {
 function updateCaptureDetails(job) {
   const capturedFrames = job.captured_frames ?? job.frames_captured ?? 0;
   const estimatedFrames = job.estimated_frames ?? job.total_frames ?? 0;
+  if (ui.jobAdaptiveExposure) {
+    ui.jobAdaptiveExposure.hidden = !job.adaptive_exposure
+      || !["running", "recovering_camera", "stopping"].includes(job.state);
+    const actual = job.actual_exposure_seconds;
+    ui.jobExposureValue.textContent = actual > 0
+      ? `${Number(actual.toPrecision(4))} s`
+      : capturedFrames > 0 ? "Unavailable" : "Metering…";
+  }
   ui.jobProgress.textContent = String(capturedFrames);
   ui.jobEstimatedFrames.textContent = String(estimatedFrames);
   ui.jobElapsed.textContent = ["running", "recovering_camera", "stopping", "generating_preview", "completed", "cancelled", "failed"].includes(job.state)
@@ -613,7 +621,10 @@ function populateConfig(config) {
   const durationSeconds = Number(config.timelapse.duration_seconds || 0);
   ui.durationHours.value = config.timelapse.duration_hours ?? Math.floor(durationSeconds / 3600);
   ui.durationMinutes.value = config.timelapse.duration_minutes ?? Math.floor((durationSeconds % 3600) / 60);
-  ui.exposureTimeSeconds.value = config.timelapse.exposure_time_seconds;
+  const exposure = config.timelapse.exposure_time_seconds;
+  ui.exposureMode.value = exposure > 0 ? "fixed" : "auto";
+  if (exposure > 0) ui.exposureTimeSeconds.value = exposure;
+  updateExposureInput();
   updateExposureRecommendation();
   updateMissionEstimates();
 }
@@ -625,12 +636,20 @@ function updateExposureRecommendation() {
   ui.exposureRecommendation.textContent = `Informational star-trail guideline: about ${recommendation.toFixed(1)} seconds maximum.`;
 }
 
+function updateExposureInput() {
+  if (!ui.exposureMode) return;
+  const adaptive = ui.exposureMode.value === "auto";
+  ui.fixedExposureLabel.hidden = adaptive;
+  ui.exposureTimeSeconds.disabled = adaptive || ui.exposureMode.disabled;
+}
+
 function timelapseValues() {
   const hours = Number(ui.durationHours.value);
   const minutes = Number(ui.durationMinutes.value);
   return {
     interval: Number(ui.intervalSeconds.value),
-    exposure: Number(ui.exposureTimeSeconds.value),
+    adaptive: ui.exposureMode.value === "auto",
+    exposure: ui.exposureMode.value === "auto" ? 0 : Number(ui.exposureTimeSeconds.value),
     hours,
     minutes,
     duration: (hours * 60 + minutes) * 60,
@@ -667,8 +686,8 @@ function captureSettingsValidationMessage(values) {
     return "Mission Duration must be greater than zero.";
   } else if (!Number.isFinite(values.interval) || values.interval <= 0) {
     return "Capture Interval must be greater than zero.";
-  } else if (ui.exposureTimeSeconds.value === "" || !Number.isFinite(values.exposure) || values.exposure < 0) {
-    return "Exposure Time must be zero or greater.";
+  } else if (!values.adaptive && (!Number.isFinite(values.exposure) || values.exposure <= 0 || values.exposure > 86400)) {
+    return "Fixed exposure must be greater than zero and at most 86400 seconds.";
   } else if (Math.ceil((values.duration / Math.max(values.interval, values.exposure)) - 1e-9) > 1000000) {
     return "Mission settings would capture more than 1,000,000 frames. Increase Capture Interval or shorten Mission Duration.";
   }
@@ -690,7 +709,9 @@ function validateCaptureSettings() {
 function validateTimelapseStart({ requireSchedule = false } = {}) {
   const values = timelapseValues();
   let message = captureSettingsValidationMessage(values);
-  if (!message && values.interval < values.exposure) {
+  if (!message && values.adaptive && values.interval < 1) {
+    message = "Auto time-lapse requires a capture interval of at least 1 second.";
+  } else if (!message && values.interval < values.exposure) {
     message = "Timelapse Capture Interval must be greater than or equal to Exposure Time.";
   } else if (!message && requireSchedule && ui.startMode.value === "scheduled" && !ui.scheduledStartAt.value) {
     message = "Choose a future local date and time for the scheduled start.";
@@ -737,6 +758,7 @@ function updateControls() {
   ui.timelapseForm.querySelectorAll("input, select, button").forEach((control) => {
     control.disabled = state.pending.has("settings") || jobActive;
   });
+  updateExposureInput();
 }
 
 let fastPolling = false;
@@ -827,10 +849,9 @@ function bindEvents() {
     notify("Preview stream refreshed");
   });
   ui.captureStill.addEventListener("click", () => {
-    const rawExposure = ui.exposureTimeSeconds.value;
-    const exposure = Number(rawExposure);
-    if (rawExposure === "" || !Number.isFinite(exposure) || exposure < 0 || exposure > 86400) {
-      notify("Exposure Time must be a number between 0 and 86400 seconds.", true);
+    const { adaptive, exposure } = timelapseValues();
+    if (!adaptive && (!Number.isFinite(exposure) || exposure <= 0 || exposure > 86400)) {
+      notify("Fixed exposure must be greater than zero and at most 86400 seconds.", true);
       return;
     }
     const message = exposure > 0
@@ -855,6 +876,7 @@ function bindEvents() {
         duration_hours: values.hours,
         duration_minutes: values.minutes,
         exposure_time_seconds: values.exposure,
+        adaptive_exposure: values.adaptive,
         scheduled_start_at: ui.startMode.value === "scheduled" ? ui.scheduledStartAt.value : null,
       },
     });
@@ -896,6 +918,10 @@ function bindEvents() {
   });
   ui.focalLength.addEventListener("change", updateExposureRecommendation);
   ui.intervalSeconds.addEventListener("input", validateCaptureSettings);
+  ui.exposureMode.addEventListener("change", () => {
+    updateExposureInput();
+    validateCaptureSettings();
+  });
   ui.exposureTimeSeconds.addEventListener("input", validateCaptureSettings);
   ui.durationHours.addEventListener("input", validateCaptureSettings);
   ui.durationMinutes.addEventListener("input", validateCaptureSettings);

@@ -107,9 +107,15 @@ class Picamera2Backend:
             configured_main = (configured_main[1], configured_main[0])
             configured_lores = (configured_lores[1], configured_lores[0])
         raw = camera_config.get("raw") or {}
+        exposure_control = getattr(self._camera, "camera_controls", {}).get("ExposureTime")
+        exposure_limits = (
+            (max(1, exposure_control[0]) / 1e6, exposure_control[1] / 1e6)
+            if exposure_control else None
+        )
         self._info = {
             "available": True,
             "backend": "picamera2",
+            "exposure_limits_seconds": exposure_limits,
             "model": properties.get("Model", "Raspberry Pi Camera"),
             "mode": f"{raw.get('size', 'auto')} {raw.get('format', '')}".strip(),
             "configured_resolution": {"width": configured_main[0], "height": configured_main[1]},
@@ -173,10 +179,16 @@ class Picamera2Backend:
         self._stop_camera()
 
     def capture_file(self, path: Path) -> None:
+        self._capture_with_recovery(path, adaptive=False)
+
+    def capture_adaptive_file(self, path: Path) -> float | None:
+        return self._capture_with_recovery(path, adaptive=True)
+
+    def _capture_with_recovery(self, path: Path, *, adaptive: bool) -> float | None:
         if self._camera is None:
             raise RuntimeError("Picamera2 has not been initialized.")
         try:
-            self._capture_file_once(path)
+            return self._capture_file_once(path, adaptive=adaptive)
         except Exception as exc:
             if not self._is_pipeline_broken_pipe(exc):
                 raise
@@ -185,15 +197,17 @@ class Picamera2Backend:
                 "recreating Picamera2 and retrying once."
             )
             self._recreate_camera()
-            self._capture_file_once(path)
+            return self._capture_file_once(path, adaptive=adaptive)
 
-    def _capture_file_once(self, path: Path) -> None:
+    def _capture_file_once(self, path: Path, *, adaptive: bool) -> float | None:
         started_for_capture = not self._started
         if started_for_capture:
             self._camera.start()
             self._started = True
             time.sleep(0.75)
         try:
+            if adaptive:
+                return self._capture_metered_request(path)
             if self._exposure_time_seconds > 0:
                 self._wait_for_manual_exposure()
             if self._software_orientation:
@@ -205,6 +219,32 @@ class Picamera2Backend:
         finally:
             if started_for_capture:
                 self._stop_camera()
+
+    def _capture_metered_request(self, path: Path) -> float | None:
+        target = round(self._exposure_time_seconds * 1e6)
+        # Short exposures need tighter tolerances than the legacy still path.
+        tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
+        deadline = time.monotonic() + max(
+            EXPOSURE_SETTLE_MINIMUM_SECONDS,
+            self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
+        )
+        while time.monotonic() < deadline:
+            request = self._camera.capture_request()
+            try:
+                observed = request.get_metadata().get("ExposureTime")
+                if target and observed is not None and abs(observed - target) > tolerance:
+                    continue
+                if self._software_orientation:
+                    image = apply_pillow_orientation(
+                        request.make_image("main"), self._config.orientation
+                    )
+                    image.save(path, format="JPEG", quality=self._config.image.jpeg_quality)
+                else:
+                    request.save("main", str(path), format="jpeg")
+                return observed / 1e6 if observed else None
+            finally:
+                request.release()
+        raise RuntimeError(f"Camera did not settle at adaptive exposure {target} us.")
 
     def set_exposure(self, exposure_time_seconds: float) -> None:
         if self._camera is None or self._config is None:

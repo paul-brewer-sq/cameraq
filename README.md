@@ -199,6 +199,8 @@ remain available.
 
 ## Time-Lapse Workflow
 
+Control’s **Auto** mode uses [Adaptive Exposure V1](docs/adaptive-exposure.md) for time-lapse. **Fixed** keeps a manual shutter time, and Auto stills use native camera metering.
+
 The primary Capture Settings inputs are Capture Interval in seconds, Exposure Time in
 seconds, and Mission Duration as whole hours and minutes. `0` exposure keeps automatic
 exposure; a positive value applies manual exposure for the time-lapse and automatic
