@@ -16,6 +16,7 @@ from PIL import Image
 
 from cameraq.config import ConfigService
 from cameraq.errors import CameraQError
+from cameraq.storage.library import MISSION_ID, MissionLibrary, PROTECTED_MISSION, deletion_hold
 
 
 class StorageService:
@@ -28,6 +29,7 @@ class StorageService:
         self._logger = logger
         self._lock = threading.RLock()
         self._root = config.resolved_storage_path()
+        self.library = MissionLibrary(self)
         self._active_path: Path | None = None
         self._active_metadata: dict[str, Any] | None = None
         self._initialization_error: str | None = None
@@ -563,6 +565,56 @@ class StorageService:
         ):
             raise CameraQError("media_not_found", "Media was not found.", 404)
         return video_path
+
+    def delete_mission(self, mission_id: str) -> dict[str, Any]:
+        self._require_available()
+        if not MISSION_ID.fullmatch(mission_id):
+            raise CameraQError("mission_not_found", "Mission was not found.", 404)
+        if mission_id == PROTECTED_MISSION:
+            raise CameraQError("mission_protected", deletion_hold(mission_id, {}), 409)
+        with self._lock:
+            mission = self._root / mission_id
+            metadata_path = mission / "mission.json"
+            if mission.is_symlink() or metadata_path.is_symlink():
+                raise CameraQError("unsafe_mission", "Mission contains an unsafe storage path.", 409)
+            metadata = self.mission(mission_id)
+            if metadata.get("mission_type") != "timelapse" or metadata.get("mission_id", mission_id) != mission_id:
+                raise CameraQError("mission_not_found", "Time-lapse mission was not found.", 404)
+            hold = deletion_hold(mission_id, metadata)
+            if hold:
+                raise CameraQError("mission_busy", hold, 409)
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise CameraQError("mission_delete_unavailable", "Safe mission removal is unavailable.", 503)
+            staged = f".deleting-{mission_id}-{uuid.uuid4().hex[:8]}"
+            detached = False
+            try:
+                root_fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    device = os.fstat(root_fd).st_dev
+                    paths = [mission]
+                    for path in paths:
+                        stat = path.lstat()
+                        if path.is_symlink() or stat.st_dev != device or os.path.ismount(path):
+                            raise CameraQError("unsafe_mission", "Mission contains a link or mounted path.", 409)
+                        if path.is_dir():
+                            paths.extend(path.iterdir())
+                    os.rename(mission_id, staged, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                    detached = True
+                    if self._active_path == mission:
+                        self._active_path = self._active_metadata = None
+                    shutil.rmtree(staged, dir_fd=root_fd)
+                finally:
+                    os.close(root_fd)
+            except OSError as error:
+                self._logger.exception("Mission deletion failed: %s (staged=%s)", mission_id, detached)
+                reason = (f"Mission was removed from the Library, but some files may remain in {staged}."
+                          if detached else "Mission could not be removed.")
+                raise CameraQError("mission_delete_failed", reason, 500) from error
+            finally:
+                if detached:
+                    self.library.invalidate(mission_id)
+        self._logger.info("Time-lapse mission deleted: %s", mission_id)
+        return {"mission_id": mission_id, "deleted": True}
 
     def delete_capture(self, mission_id: str, filename: str) -> dict[str, Any]:
         image_path = self.capture_path(mission_id, filename)

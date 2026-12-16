@@ -851,7 +851,8 @@ def test_capture_library_page_uses_confirmation_and_original_only_actions(client
     css = client.get("/static/styles.css").get_data(as_text=True)
 
     assert "Media Library" in html
-    assert "lightweight 1080p timelapse previews" in html
+    assert 'id="delete-mission-dialog"' in html
+    assert "all original full-resolution images" in html
     assert 'href="/settings"' in html
     assert 'href="/help"' in html
     assert "Download Original" in javascript
@@ -863,8 +864,8 @@ def test_capture_library_page_uses_confirmation_and_original_only_actions(client
     assert 'detail("Exposure", formatExposureSeconds(item.exposure_time_seconds))' in javascript
     assert "card.append(header, thumbnailFrame, content)" in javascript
     assert 'video.preload = "none"' in javascript
-    assert '"Partial Video"' in javascript
-    assert 'render(await api("/api/media"' in javascript
+    assert '"Failed · partial"' in javascript
+    assert 'await api("/api/library"' in javascript
     assert "title.textContent = item.filename" not in javascript
     assert "Thumbnail of ${item.filename}" not in javascript
     assert "Delete ${item.filename}" not in javascript
@@ -887,5 +888,5 @@ def test_media_library_frontend_sanitizes_non_json_http_errors(client) -> None:
     assert "responseText.slice(0, 1000)" in api_source
     assert "`${failureContext} Server returned HTTP ${response.status}.`" in api_source
     assert '"Unable to load the Media Library."' in javascript
-    assert 'render(await api("/api/media"' in javascript
+    assert 'await api("/api/library"' in javascript
     assert 'message.textContent = error.message' in javascript

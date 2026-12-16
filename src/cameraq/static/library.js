@@ -2,7 +2,12 @@
 
 const library = document.getElementById("capture-library");
 const message = document.getElementById("library-message");
-const count = document.getElementById("library-count");
+const summary = document.getElementById("library-summary");
+const deleteDialog = document.getElementById("delete-mission-dialog");
+const confirmDelete = document.getElementById("confirm-delete-mission");
+let pendingMission = null;
+let inventory = null;
+let loadGeneration = 0;
 const notification = document.getElementById("notification");
 let notificationTimer = null;
 
@@ -69,7 +74,8 @@ async function api(path, options = {}, failureContext = "Request failed.") {
 }
 
 function formatBytes(value) {
-  const units = ["B", "KB", "MB", "GB"];
+  if (value == null) return "Unavailable";
+  const units = ["B", "KB", "MB", "GB", "TB"];
   let selected = Number(value);
   let index = 0;
   while (selected >= 1024 && index < units.length - 1) {
@@ -80,6 +86,9 @@ function formatBytes(value) {
 }
 
 function formatCaptureTimestamp(value) {
+  if (!value) return { date: "Unknown capture date", time: "", spoken: "Unknown capture date" };
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  if (dateOnly) value += "T12:00:00";
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) {
     return { date: value || "Unknown capture time", time: "", spoken: value || "Unknown capture time" };
@@ -89,6 +98,7 @@ function formatCaptureTimestamp(value) {
     day: "numeric",
     year: "numeric",
   });
+  if (dateOnly) return { date: dateText, time: "", spoken: dateText };
   const timeText = date.toLocaleTimeString([], {
     hour: "numeric",
     minute: "2-digit",
@@ -126,8 +136,8 @@ function formatExposureBadge(value) {
 function mediaUrl(item, suffix = "") {
   const mission = encodeURIComponent(item.mission_id);
   const filename = encodeURIComponent(item.filename);
-  if (item.media_type === "video") {
-    return `/api/videos/${mission}/${filename}${suffix}`;
+  if (item.media_type === "mission") {
+    return `${missionUrl(item)}/preview${suffix}`;
   }
   return `/api/captures/${mission}/${filename}${suffix}`;
 }
@@ -142,15 +152,106 @@ function detail(label, value) {
   return row;
 }
 
+function formatDuration(value) {
+  if (value == null) return "Unavailable";
+  if (value < 60) return formatExposureSeconds(Math.round(value * 10) / 10);
+  const minutes = Math.floor(value / 60);
+  const seconds = Math.floor(value % 60).toString().padStart(2, "0");
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+  return `${minutes}m ${seconds}s`;
+}
+
+function resolution(value) {
+  return value?.width && value?.height ? `${value.width} × ${value.height}` : "Unavailable";
+}
+
+function missionUrl(item) {
+  return `/api/library/missions/${encodeURIComponent(item.mission_id)}`;
+}
+
+function renderSummary(data) {
+  summary.replaceChildren(
+    detail("Stills", data.still_count.toLocaleString()),
+    detail("Time-lapse missions", data.mission_count.toLocaleString()),
+    detail("Original time-lapse images", data.frame_count.toLocaleString()),
+    detail("Original image storage", formatBytes(data.image_bytes)),
+    detail("Generated video storage", formatBytes(data.video_bytes)),
+    detail("Total mission storage", formatBytes(data.mission_bytes)),
+    detail("Available storage", formatBytes(data.free_bytes)),
+  );
+}
+
+function missionStatus(item) {
+  if (item.partial_preview && item.status === "failed") return "Failed · partial";
+  if (item.completed_early) return "Completed early";
+  const status = (item.status || "Unknown").replaceAll("_", " ");
+  return status[0].toUpperCase() + status.slice(1);
+}
+
+function missionPreview(item, frame, timestamp) {
+  if (!item.thumbnail && !item.filename) {
+    frame.textContent = "Preview unavailable";
+    return;
+  }
+  const image = document.createElement("img");
+  if (item.thumbnail) {
+    image.loading = "lazy";
+    image.className = "capture-thumbnail";
+    image.alt = `Representative frame from ${timestamp.spoken}`;
+    image.src = `${missionUrl(item)}/thumbnail`;
+    image.addEventListener("error", () => {
+      image.remove();
+      if (!item.filename) frame.textContent = "Thumbnail unavailable";
+    });
+  }
+  if (!item.filename) {
+    frame.append(image);
+    return;
+  }
+  const play = document.createElement("button");
+  play.className = "mission-play";
+  play.type = "button";
+  play.setAttribute("aria-label", `Play preview for ${timestamp.spoken}`);
+  if (item.thumbnail) play.append(image);
+  const icon = document.createElement("span");
+  icon.className = "mission-play-icon";
+  icon.textContent = "▶";
+  play.append(icon);
+  play.addEventListener("click", () => {
+    const video = document.createElement("video");
+    video.className = "library-video";
+    video.controls = true;
+    video.preload = "none";
+    video.src = mediaUrl(item);
+    video.setAttribute("playsinline", "");
+    video.setAttribute("aria-label", `Time-lapse preview from ${timestamp.spoken}`);
+    if (item.thumbnail) video.poster = `${missionUrl(item)}/thumbnail`;
+    frame.replaceChildren(video);
+    video.focus();
+    video.play().catch(() => {});
+  }, { once: true });
+  frame.append(play);
+}
+
+function openMissionDelete(item, timestamp) {
+  pendingMission = item;
+  document.getElementById("delete-mission-info").replaceChildren(
+    detail("Capture date", timestamp.spoken),
+    detail("Mission", item.mission_id),
+    detail("Capture duration", formatDuration(item.capture_duration)),
+    detail("Original images", item.frame_count.toLocaleString()),
+    detail("Storage to reclaim", formatBytes(item.total_bytes)),
+  );
+  document.getElementById("delete-mission-error").textContent = "";
+  deleteDialog.showModal();
+}
+
 function render(items) {
   library.replaceChildren();
-  const stillCount = items.filter((item) => item.media_type === "still").length;
-  const videoCount = items.filter((item) => item.media_type === "video").length;
-  count.textContent = `${stillCount.toLocaleString()} still${stillCount === 1 ? "" : "s"} · ${videoCount.toLocaleString()} video${videoCount === 1 ? "" : "s"}`;
   message.hidden = items.length > 0;
   message.textContent = items.length ? "" : "No captured media is available.";
   for (const item of items) {
-    const isVideo = item.media_type === "video";
+    const isVideo = item.media_type === "mission";
     const card = document.createElement("article");
     card.className = `capture-card ${isVideo ? "video-card" : "still-card"}`;
     const timestamp = formatCaptureTimestamp(item.captured_at);
@@ -161,7 +262,7 @@ function render(items) {
     if (isVideo) {
       const title = document.createElement("span");
       title.className = "capture-card-title";
-      title.textContent = item.title || "Timelapse Preview";
+      title.textContent = item.title?.toLowerCase() === "timelapse" ? "Time-lapse" : item.title || "Time-lapse";
       heading.append(title);
     }
     const captured = document.createElement("time");
@@ -179,7 +280,7 @@ function render(items) {
     const mediaType = document.createElement("span");
     mediaType.className = "media-type-badge";
     mediaType.textContent = isVideo
-      ? item.partial_preview ? "Partial Video" : "Video"
+      ? missionStatus(item)
       : "Still";
     header.append(heading, mediaType);
 
@@ -189,14 +290,7 @@ function render(items) {
       : "capture-thumbnail-frame";
 
     if (isVideo) {
-      const video = document.createElement("video");
-      video.className = "library-video";
-      video.controls = true;
-      video.preload = "none";
-      video.src = mediaUrl(item);
-      video.setAttribute("playsinline", "");
-      video.setAttribute("aria-label", `${item.title || "Timelapse preview"} created ${timestamp.spoken}`);
-      thumbnailFrame.append(video);
+      missionPreview(item, thumbnailFrame, timestamp);
     } else {
       const image = document.createElement("img");
       image.className = "capture-thumbnail";
@@ -220,14 +314,12 @@ function render(items) {
     const details = document.createElement("dl");
     details.className = "capture-metadata";
     if (isVideo) {
+      details.classList.add("mission-metrics");
       details.append(
-        detail("Media type", item.partial_preview ? "Partial timelapse video" : "Timelapse video"),
-        ...(item.partial_preview ? [detail("Mission outcome", "Failed · valid frames preserved")] : []),
-        ...(item.completed_early ? [detail("Mission outcome", "Completed early · stopped by user")] : []),
-        detail("Created", timestamp.spoken),
-        detail("Resolution", `${item.resolution.width} × ${item.resolution.height}`),
-        detail("File size", formatBytes(item.size_bytes)),
-        detail("Format", "H.264 MP4"),
+        detail("Capture duration", formatDuration(item.capture_duration)),
+        detail("Original images", item.frame_count.toLocaleString()),
+        detail("Video playback", formatDuration(item.video.duration)),
+        detail("Mission storage", formatBytes(item.total_bytes)),
       );
     } else {
       details.append(
@@ -245,8 +337,19 @@ function render(items) {
     download.className = "button";
     download.textContent = isVideo ? "Download Preview" : "Download Original";
     download.href = mediaUrl(item, "/download");
-    actions.append(download);
-    if (!isVideo) {
+    if (!isVideo || item.filename) actions.append(download);
+    if (isVideo) {
+      const remove = document.createElement("button");
+      remove.className = "button mission-delete";
+      remove.type = "button";
+      const icon = document.createElement("span");
+      icon.textContent = "🗑";
+      icon.setAttribute("aria-hidden", "true");
+      remove.append(icon, " Delete Mission");
+      remove.disabled = Boolean(item.deletion_hold);
+      remove.addEventListener("click", () => openMissionDelete(item, timestamp));
+      actions.append(remove);
+    } else {
       const remove = document.createElement("button");
       remove.className = "button danger";
       remove.type = "button";
@@ -269,22 +372,101 @@ function render(items) {
       });
       actions.append(remove);
     }
-    content.append(details, actions);
+    content.append(details);
+    if (isVideo) {
+      const disclosure = document.createElement("details");
+      disclosure.className = "mission-details";
+      const label = document.createElement("summary");
+      label.textContent = "Details";
+      const metadata = document.createElement("dl");
+      metadata.className = "capture-metadata";
+      const range = item.adaptive_range?.map(formatExposureSeconds).join(" – ");
+      const stamp = (time) => time ? formatCaptureTimestamp(time).spoken : "Unavailable";
+      metadata.append(
+        detail("Mission", item.mission_id),
+        detail("Started", stamp(item.start)),
+        detail("Stopped", stamp(item.stop)),
+        detail("Exposure mode", item.exposure_mode || "Unavailable"),
+        detail("Exposure time", item.exposure_seconds == null ? "Unavailable" : formatExposureSeconds(item.exposure_seconds)),
+        ...(range ? [detail("Recorded adaptive range", range)] : []),
+        detail("Requested interval", formatExposureSeconds(item.requested_interval)),
+        detail("Effective interval (estimated)", formatExposureSeconds(item.effective_interval == null ? null : Number(item.effective_interval.toFixed(2)))),
+        detail("Skipped slots", item.skipped_slots?.toLocaleString() ?? "Unavailable"),
+        detail("Original resolution", resolution(item.original_resolution)),
+        detail("Video resolution", resolution(item.video)),
+        detail("Video file size", formatBytes(item.preview_bytes)),
+        detail("Codec", item.video.codec?.toUpperCase() || "Unavailable"),
+        detail("Frame rate", item.video.fps ? `${Number(item.video.fps.toFixed(2))} fps` : "Unavailable"),
+      );
+      disclosure.append(label, metadata);
+      content.append(disclosure);
+    }
+    content.append(actions);
+    if (isVideo && item.deletion_hold) {
+      const note = document.createElement("p");
+      note.className = "mission-hold";
+      note.textContent = item.deletion_hold;
+      content.append(note);
+    }
     card.append(header, thumbnailFrame, content);
     library.append(card);
   }
 }
 
-async function loadLibrary() {
-  message.hidden = false;
-  message.textContent = "Loading media…";
+async function loadLibrary({ quiet = false, force = false } = {}) {
+  const generation = ++loadGeneration;
+  if (!quiet) {
+    message.hidden = false;
+    message.textContent = "Loading media…";
+  }
   try {
-    render(await api("/api/media", {}, "Unable to load the Media Library."));
+    const data = await api("/api/library", {}, "Unable to load the Media Library.");
+    if (generation !== loadGeneration) return;
+    renderSummary(data.summary);
+    const nextInventory = JSON.stringify(data.items);
+    if (nextInventory !== inventory && (force || !quiet || (!deleteDialog.open &&
+        !library.querySelector("video, details[open]") && !library.contains(document.activeElement)))) {
+      render(data.items);
+      inventory = nextInventory;
+    } else {
+      message.hidden = true;
+    }
   } catch (error) {
+    if (generation !== loadGeneration || quiet) return;
     message.textContent = error.message;
     notify(error.message, true);
   }
 }
 
-document.getElementById("refresh-library").addEventListener("click", loadLibrary);
-document.addEventListener("DOMContentLoaded", loadLibrary);
+deleteDialog.addEventListener("cancel", (event) => {
+  if (confirmDelete.disabled) event.preventDefault();
+});
+confirmDelete.addEventListener("click", async () => {
+  if (!pendingMission || confirmDelete.disabled) return;
+  const item = pendingMission;
+  const cancel = document.getElementById("cancel-delete-mission");
+  const errorMessage = document.getElementById("delete-mission-error");
+  confirmDelete.disabled = cancel.disabled = true;
+  errorMessage.textContent = "";
+  try {
+    await api(missionUrl(item), {
+      method: "DELETE",
+      headers: { "X-CameraQ-Action": "delete-mission" },
+    }, "Unable to delete mission.");
+    deleteDialog.close();
+    notify("Mission deleted permanently.");
+    await loadLibrary();
+    document.getElementById("refresh-library").focus();
+  } catch (error) {
+    errorMessage.textContent = error.message;
+    await loadLibrary({ quiet: true, force: true });
+  } finally {
+    confirmDelete.disabled = cancel.disabled = false;
+  }
+});
+
+document.getElementById("refresh-library").addEventListener("click", () => loadLibrary());
+document.addEventListener("DOMContentLoaded", () => loadLibrary());
+setInterval(() => {
+  if (!document.hidden) loadLibrary({ quiet: true });
+}, 30000);

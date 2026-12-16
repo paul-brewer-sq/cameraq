@@ -658,6 +658,12 @@ class CaptureService:
                 failure_message=str(exc),
             )
 
+    def delete_library_mission(self, mission_id: str) -> dict[str, Any]:
+        # Capture finalization marks the preview queued under this same lock
+        # before the encoder starts work. Its terminal update releases the hold.
+        with self._lock:
+            return self._storage.delete_mission(mission_id)
+
     def create_mission(self, name: str | None) -> dict[str, Any]:
         with self._lock:
             if self._status["state"] in self.ACTIVE_STATES:

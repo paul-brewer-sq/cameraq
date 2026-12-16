@@ -279,6 +279,37 @@ def media_library():
     return success(services().storage.list_media())
 
 
+@api.get("/library")
+def mission_library():
+    return success(services().storage.library.catalog())
+
+
+@api.get("/library/missions/<mission_id>/thumbnail")
+def mission_thumbnail(mission_id: str):
+    frame = services().storage.library.thumbnail(mission_id)
+    return send_file(io.BytesIO(frame), mimetype="image/jpeg", max_age=300)
+
+
+@api.get("/library/missions/<mission_id>/preview")
+@api.get("/library/missions/<mission_id>/preview/download", defaults={"download": True})
+def mission_preview(mission_id: str, download: bool = False):
+    path = services().storage.library.preview(mission_id)
+    return send_file(path, mimetype="video/mp4", as_attachment=download,
+                     download_name=path.name, conditional=True, max_age=0)
+
+
+@api.delete("/library/missions/<mission_id>")
+def mission_delete(mission_id: str):
+    origin = request.headers.get("Origin")
+    if (
+        request.headers.get("X-CameraQ-Action") != "delete-mission"
+        or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin")
+        or (origin is not None and origin != request.host_url.rstrip("/"))
+    ):
+        raise CameraQError("cross_origin_request", "Mission deletion requires a same-origin request.", 403)
+    return success(services().capture.delete_library_mission(mission_id))
+
+
 @api.get("/captures/<mission_id>/<filename>/thumbnail")
 def capture_thumbnail(mission_id: str, filename: str):
     image_path = services().storage.capture_path(mission_id, filename)

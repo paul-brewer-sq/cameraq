@@ -12,7 +12,7 @@ CameraQ capabilities include:
 - Automatic asynchronous 1080p H.264 preview-video generation after a successful time-lapse
 - Image and orientation settings shared by preview and saved media
 - One timestamped mission per still capture or time-lapse run
-- Browser Media Library for viewing/downloading still JPEGs and playing/downloading timelapse preview MP4s
+- Browser Media Library for viewing/downloading still JPEGs and playing/downloading timelapse preview MP4s See the [Media Library guide](docs/media-library.md).
 - Storage, Raspberry Pi system, power, and throttling status
 - Persistent application logs and a bounded browser log view
 - Explicit mock-camera mode for development without hardware
