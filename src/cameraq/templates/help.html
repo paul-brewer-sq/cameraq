@@ -45,7 +45,7 @@
               <ol>
                 <li>Confirm the header shows Connected, Ready, and Healthy.</li>
                 <li>Select <strong>Start Preview</strong> and frame the complete image.</li>
-                <li>Set exposure, interval, duration, and whether the timelapse begins now or later.</li>
+                <li>Choose an exposure mode, interval, duration and start time. For a time-lapse, press <strong>Set Capture Configuration</strong> and verify Camera Configuration.</li>
                 <li>Select <strong>Capture Still</strong> or <strong>Begin Timelapse</strong>.</li>
                 <li>Monitor capture and preview processing in Capture Status, then retrieve media from Library.</li>
               </ol>
@@ -59,11 +59,15 @@
 
             <section id="still" class="appliance-card help-card">
               <h2>Still capture</h2>
-              <p>Capture Still saves one full-resolution image in a new automatically named mission. Exposure Time applies to the still: zero uses automatic exposure, while a positive value is used temporarily before automatic exposure is restored.</p>
+              <p>Capture Still saves one full-resolution image in a new automatically named mission. Manual temporarily uses the displayed shutter, including an unsaved edit. Other modes use native metering for stills.</p>
             </section>
 
             <section id="timelapse" class="appliance-card help-card">
               <h2>Timelapse capture</h2>
+              <h3>Choose and set a mode</h3>
+              <p>Auto uses native daylight metering. Manual holds the fixed shutter. Experimental Adaptive meters the first frame and gradually adjusts shutter in either direction up to your nighttime target. The previous Auto time-lapse used Adaptive V1. Choose an explicit mode to replace a legacy setting.</p>
+              <p>Select a lens for Manual or Adaptive. Use recommendation copies the approximate star-trail guideline. Try a 30 s interval for 11 s exposures or 45 s for 15 s, then verify the actual cadence. Short intervals can skip frames.</p>
+              <p>Choose Set Capture Configuration to save on the Pi or Discard edits to restore the saved plan. Begin Timelapse uses that saved plan. Changes for the next mission leave scheduled and running jobs alone. Check actual exposure, gain when available and skipped slots under Camera Configuration.</p>
               <h3>Start now</h3>
               <p>Choose Now, review the calculated frame count, and select Begin Timelapse. The first frame is captured immediately.</p>
               <h3>Schedule on the appliance</h3>

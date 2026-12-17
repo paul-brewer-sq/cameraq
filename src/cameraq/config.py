@@ -173,6 +173,11 @@ class TimelapseConfig:
     duration_seconds: float = 3600.0
     exposure_time_seconds: float = 0.0
     output_frame_rate: int = DEFAULT_OUTPUT_FRAME_RATE
+    exposure_mode: str | None = None  # Legacy numeric zero has no saved mode.
+    lens_mm: int | None = None
+    nighttime_target_seconds: float | None = None
+    scheduled_start_at: str | None = None
+    allow_skipped_slots: bool = False
 
     @property
     def duration_hours(self) -> int:
@@ -212,6 +217,11 @@ class TimelapseConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "exposure_mode": self.exposure_mode,
+            "lens_mm": self.lens_mm,
+            "nighttime_target_seconds": self.nighttime_target_seconds,
+            "scheduled_start_at": self.scheduled_start_at,
+            "allow_skipped_slots": self.allow_skipped_slots,
             "interval_seconds": self.interval_seconds,
             "duration_seconds": self.duration_seconds,
             "duration_hours": self.duration_hours,
@@ -275,7 +285,34 @@ class TimelapseConfig:
             1,
             120,
         )
+        mode = data.get("exposure_mode")
+        if mode not in (None, "auto", "manual", "adaptive"):
+            raise ConfigurationError("Select Auto, Manual, or Adaptive.")
+        lens = data.get("lens_mm")
+        if lens is not None and (type(lens) is not int or lens not in (6, 8, 12, 16, 25)):
+            raise ConfigurationError("Choose a CameraQ lens.")
+        target = data.get("nighttime_target_seconds")
+        scheduled = data.get("scheduled_start_at")
+        if scheduled is not None and not isinstance(scheduled, str):
+            raise ConfigurationError("Scheduled start must be a local date and time.")
+        if target is not None:
+            target = validate_exposure_time_seconds(target)
+        if mode is not None:
+            if mode in ("manual", "adaptive") and lens is None:
+                raise ConfigurationError("Select the installed lens.")
+            if (mode == "manual") != (exposure_time_seconds > 0):
+                raise ConfigurationError("Only Manual requires a positive fixed exposure.")
+            if mode == "adaptive":
+                if not target or interval_seconds < 1:
+                    raise ConfigurationError("Adaptive requires a positive target and at least a 1 s interval.")
+            elif target is not None:
+                raise ConfigurationError("Only Adaptive uses a nighttime target.")
         result = cls(
+            exposure_mode=mode,
+            lens_mm=lens,
+            nighttime_target_seconds=target,
+            scheduled_start_at=scheduled or None,
+            allow_skipped_slots=_boolean(data.get("allow_skipped_slots", False), "allow_skipped_slots"),
             interval_seconds=interval_seconds,
             duration_seconds=duration_seconds,
             exposure_time_seconds=exposure_time_seconds,
@@ -474,6 +511,10 @@ class ConfigService:
     def propose_timelapse(self, values: Mapping[str, Any]) -> AppConfig:
         current = self.get()
         merged = current.timelapse.to_dict()
+        if "exposure_time_seconds" in values and "exposure_mode" not in values:
+            # Numeric-only clients predate separate mode and schedule selection.
+            merged.update(exposure_mode=None, nighttime_target_seconds=None,
+                          scheduled_start_at=None, allow_skipped_slots=False)
         excluded = {"duration_hours", "duration_minutes", "frame_count"}
         if "duration_hours" in values or "duration_minutes" in values:
             merged["duration_seconds"] = mission_duration_seconds(

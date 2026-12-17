@@ -179,16 +179,16 @@ class Picamera2Backend:
         self._stop_camera()
 
     def capture_file(self, path: Path) -> None:
-        self._capture_with_recovery(path, adaptive=False)
+        self._capture_with_recovery(path, metered=False)
 
-    def capture_adaptive_file(self, path: Path) -> float | None:
-        return self._capture_with_recovery(path, adaptive=True)
+    def capture_timelapse_file(self, path: Path, *, ceiling: float | None = None) -> dict[str, Any] | None:
+        return self._capture_with_recovery(path, metered=True, ceiling=ceiling)
 
-    def _capture_with_recovery(self, path: Path, *, adaptive: bool) -> float | None:
+    def _capture_with_recovery(self, path: Path, *, metered: bool, ceiling: float | None = None) -> dict[str, Any] | None:
         if self._camera is None:
             raise RuntimeError("Picamera2 has not been initialized.")
         try:
-            return self._capture_file_once(path, adaptive=adaptive)
+            return self._capture_file_once(path, metered=metered, ceiling=ceiling)
         except Exception as exc:
             if not self._is_pipeline_broken_pipe(exc):
                 raise
@@ -197,17 +197,17 @@ class Picamera2Backend:
                 "recreating Picamera2 and retrying once."
             )
             self._recreate_camera()
-            return self._capture_file_once(path, adaptive=adaptive)
+            return self._capture_file_once(path, metered=metered, ceiling=ceiling)
 
-    def _capture_file_once(self, path: Path, *, adaptive: bool) -> float | None:
+    def _capture_file_once(self, path: Path, *, metered: bool, ceiling: float | None = None) -> dict[str, Any] | None:
         started_for_capture = not self._started
         if started_for_capture:
             self._camera.start()
             self._started = True
             time.sleep(0.75)
         try:
-            if adaptive:
-                return self._capture_metered_request(path)
+            if metered:
+                return self._capture_metered_request(path, ceiling)
             if self._exposure_time_seconds > 0:
                 self._wait_for_manual_exposure()
             if self._software_orientation:
@@ -220,7 +220,7 @@ class Picamera2Backend:
             if started_for_capture:
                 self._stop_camera()
 
-    def _capture_metered_request(self, path: Path) -> float | None:
+    def _capture_metered_request(self, path: Path, ceiling: float | None) -> dict[str, Any] | None:
         target = round(self._exposure_time_seconds * 1e6)
         # Short exposures need tighter tolerances than the legacy still path.
         tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
@@ -228,11 +228,23 @@ class Picamera2Backend:
             EXPOSURE_SETTLE_MINIMUM_SECONDS,
             self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
         )
+        discarded = 0
+        maximum_us = int(ceiling * 1e6) if ceiling is not None else None
         while time.monotonic() < deadline:
             request = self._camera.capture_request()
             try:
-                observed = request.get_metadata().get("ExposureTime")
-                if target and observed is not None and abs(observed - target) > tolerance:
+                metadata = request.get_metadata()
+                observed = metadata.get("ExposureTime")
+                if maximum_us is not None and (observed is None or observed > maximum_us):
+                    # Even the initial AE frame must respect a short operator target.
+                    if not target:
+                        target = maximum_us
+                        tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
+                        self._apply_exposure_controls(ceiling)
+                    discarded += 1
+                    continue
+                if target and (observed is None or abs(observed - target) > tolerance):
+                    discarded += 1
                     continue
                 if self._software_orientation:
                     image = apply_pillow_orientation(
@@ -241,10 +253,15 @@ class Picamera2Backend:
                     image.save(path, format="JPEG", quality=self._config.image.jpeg_quality)
                 else:
                     request.save("main", str(path), format="jpeg")
-                return observed / 1e6 if observed else None
+                return {
+                    "actual_exposure_seconds": observed / 1e6 if observed else None,
+                    "analogue_gain": metadata.get("AnalogueGain"),
+                    "digital_gain": metadata.get("DigitalGain"),
+                    "settling_frames_discarded": discarded,
+                }
             finally:
                 request.release()
-        raise RuntimeError(f"Camera did not settle at adaptive exposure {target} us.")
+        raise RuntimeError(f"Camera did not settle at requested exposure {target} us.")
 
     def set_exposure(self, exposure_time_seconds: float) -> None:
         if self._camera is None or self._config is None:

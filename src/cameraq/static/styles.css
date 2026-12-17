@@ -582,19 +582,6 @@ select:focus {
 .capture-estimates dt { color: var(--dim); font-size: 0.72rem; }
 .capture-estimates dd { margin: 0; color: #cceaff; font-size: 0.73rem; }
 
-.advanced-planning {
-  display: grid;
-  grid-template-columns: auto 92px minmax(0, 1fr);
-  align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-  color: var(--dim);
-  font-size: 0.72rem;
-}
-
-.advanced-planning select { min-height: 34px; padding-block: 4px; }
-.advanced-planning p { margin: 0; }
-
 .inline-error {
   margin: 0;
   padding: 9px 11px;
@@ -1263,4 +1250,50 @@ select:focus {
 .capture-actions.video-actions { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 @media (max-width: 360px) {
   .capture-library { grid-template-columns: minmax(0, 1fr); }
+}
+
+
+.mode-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.mode-selector button {
+  display: grid;
+  gap: 4px;
+  padding: 11px 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-control);
+  color: var(--text);
+  font-size: .83rem;
+  text-transform: uppercase;
+  font-weight: 700;
+  cursor: pointer;
+}
+.mode-selector button span { font-size: .74rem; font-weight: 400; color: var(--muted); text-transform: none; }
+.mode-selector button[aria-pressed=true] { border-color: var(--accent); background: #103a57; }
+.mode-selector button[aria-pressed=true] span { color: #bce5ff; }
+.capture-settings-form .capture-settings-grid { grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); }
+.capture-settings-form .scheduled-start-field { grid-column: 1 / -1; }
+.shutter-guide, .commit-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
+.shutter-guide, .commit-row, .cadence-warning { font-size: .8rem; line-height: 1.45; color: var(--muted); }
+.cadence-warning { display: flex; gap: 10px; color: var(--warning); align-items: center; }
+.cadence-warning input { width: 18px; height: 18px; min-height: 0; flex-shrink: 0; accent-color: var(--accent); }
+#commit-settings { text-transform: uppercase; font-size: .78rem; }
+#commit-status { margin-right: auto; }
+#commit-status[data-state=good] { color: var(--good); }
+#commit-status[data-state=warning] { color: var(--warning); }
+#commit-status[data-state=danger] { color: #ff8c85; }
+#active-configuration { padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+.configuration-title { font-size: .94rem; margin: 0 0 12px; color: #bce5ff; }
+.configuration-grid { margin: 0; display: grid; gap: 7px; }
+.configuration-grid div { display: flex; gap: 12px; justify-content: space-between; font-size: .81rem; }
+.configuration-grid dd { text-align: right; margin: 0; font-variant-numeric: tabular-nums; }
+.configuration-grid dt { color: var(--muted); }
+.configuration-grid .reading dd { color: #84d4ff; font-weight: 650; }
+@media (max-width: 560px) {
+  #commit-settings { width: 100%; }
+  .mode-selector button { font-size: .75rem; }
+  .mode-selector button span { font-size: .68rem; }
 }

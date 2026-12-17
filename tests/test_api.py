@@ -423,7 +423,7 @@ def test_capture_still_sends_the_displayed_exposure_time(client) -> None:
     assert '"Still image captured with auto exposure"' in javascript
 
 
-def test_ui_applies_interval_exposure_relationship_only_to_timelapse_start(client) -> None:
+def test_ui_commits_validated_configuration_before_timelapse_start(client) -> None:
     javascript = client.get("/static/app.js").get_data(as_text=True)
     message = "Timelapse Capture Interval must be greater than or equal to Exposure Time."
 
@@ -432,7 +432,7 @@ def test_ui_applies_interval_exposure_relationship_only_to_timelapse_start(clien
     assert "function validateTimelapseStart" in javascript
     assert javascript.count(message) == 1
     assert "if (!validateCaptureSettings()) return;" in javascript
-    assert "if (!validateTimelapseStart({ requireSchedule: true })) return;" in javascript
+    assert "if (!validateTimelapseStart()) return;" in javascript
 
 
 def test_mission_duration_inputs_replace_editable_frame_count(client) -> None:
@@ -890,3 +890,111 @@ def test_media_library_frontend_sanitizes_non_json_http_errors(client) -> None:
     assert '"Unable to load the Media Library."' in javascript
     assert 'await api("/api/library"' in javascript
     assert 'message.textContent = error.message' in javascript
+
+
+def v2_plan(mode, **changes):
+    return {
+        "exposure_mode": mode, "lens_mm": 6, "interval_seconds": 45,
+        "duration_seconds": 120, "scheduled_start_at": None,
+        "exposure_time_seconds": 11 if mode == "manual" else 0,
+        "nighttime_target_seconds": 15 if mode == "adaptive" else None,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual", "adaptive"])
+def test_committed_plan_persists_and_isolated_running_telemetry(app, client, mode):
+    from cameraq.config import ConfigService
+
+    runtime = app.extensions["cameraq_services"]
+    legacy = assert_success(client.get("/api/config"))["timelapse"]
+    assert legacy["exposure_mode"] is None
+    assert client.post("/api/timelapse/start", json={"committed": legacy}).status_code == 409
+    plan = assert_success(client.put("/api/config/timelapse", json=v2_plan(mode)))["timelapse"]
+    assert ConfigService(runtime.config.path, runtime.config.project_root).get().timelapse.to_dict() == plan
+    assert assert_success(app.test_client().get("/api/config"))["timelapse"] == plan
+    started = assert_success(client.post("/api/timelapse/start", json={"committed": plan}), 201)
+    assert started["exposure_mode"] == mode
+    assert started["adaptive_exposure"] == (mode == "adaptive")
+    assert started["nighttime_target_seconds"] == plan["nighttime_target_seconds"]
+    assert_success(client.put("/api/config/timelapse", json=v2_plan("manual", lens_mm=25)))
+    assert runtime.storage.active()["capture_settings"] == plan
+    folder = runtime.storage.root / started["mission_id"]
+    filename = "adaptive-exposure.jsonl" if mode == "adaptive" else "exposure.jsonl"
+    telemetry = folder / "logs" / filename
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not (telemetry.exists() and telemetry.stat().st_size):
+        time.sleep(0.01)
+    row = json.loads(telemetry.read_text().splitlines()[0])
+    assert row["exposure_mode"] == mode
+    assert row["requested_exposure_seconds"] == plan["exposure_time_seconds"]
+    assert row["actual_exposure_seconds"] is None and row["analogue_gain"] is None
+    assert row["frame_number"] == 1 and row["slot_index"] == 0
+    assert row["capture_processing_seconds"] >= 0
+    assert 0 <= row["highlight_fraction"] <= 1
+    assert 0 <= row["luminance"] <= 1
+    assert_success(client.post("/api/timelapse/stop"))
+
+
+def test_schedule_retains_saved_plan_and_rejects_stale_start(client):
+    later = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+    saved = assert_success(client.put(
+        "/api/config/timelapse", json=v2_plan("adaptive", scheduled_start_at=later)
+    ))["timelapse"]
+    assert client.post("/api/timelapse/start", json={"committed": {}}).status_code == 409
+    job = assert_success(client.post("/api/timelapse/start", json={"committed": saved}), 201)
+    assert job["state"] == "scheduled"
+    assert_success(client.put("/api/config/timelapse", json=v2_plan("auto")))
+    assert assert_success(client.get("/api/missions/active"))["capture_settings"] == saved
+    assert client.put("/api/config/image", json={"jpeg_quality": 80}).status_code == 409
+    assert_success(client.post("/api/timelapse/stop"))
+
+
+@pytest.mark.parametrize("invalid", [
+    {"lens_mm": 7}, {"nighttime_target_seconds": 0}, {"nighttime_target_seconds": 46},
+    {"interval_seconds": 30}, {"exposure_time_seconds": 2},
+    {"scheduled_start_at": "2001-01-01T00:00"}, {"allow_skipped_slots": "yes"},
+])
+def test_invalid_v2_plan_keeps_previous_defaults(client, invalid):
+    original = assert_success(client.get("/api/config"))
+    assert client.put("/api/config/timelapse", json=v2_plan("adaptive", **invalid)).status_code == 400
+    assert assert_success(client.get("/api/config")) == original
+
+
+def test_acknowledged_tight_cadence_keeps_full_target(client):
+    plan = v2_plan("adaptive", interval_seconds=30, allow_skipped_slots=True)
+    saved = assert_success(client.put("/api/config/timelapse", json=plan))["timelapse"]
+    assert saved["nighttime_target_seconds"] == 15
+    assert saved["interval_seconds"] == 30
+
+
+def test_v2_live_override_preserves_initial_plan_and_defaults(client):
+    saved = assert_success(client.put("/api/config/timelapse", json=v2_plan("adaptive")))["timelapse"]
+    job = assert_success(client.post("/api/timelapse/start", json={"mission_name": "Sunset"}), 201)
+    assert job["adaptive_exposure"]
+    assert_success(client.put("/api/timelapse/exposure", json={"exposure_time_seconds": 5}))
+    live = assert_success(client.get("/api/timelapse/status"))
+    assert live["exposure_mode"] == "manual"
+    assert live["nighttime_target_seconds"] is None
+    assert not live["adaptive_exposure"]
+    mission = assert_success(client.get("/api/missions/active"))
+    assert mission["initial_capture_settings"] == saved
+    assert mission["capture_settings"]["exposure_time_seconds"] == 5
+    assert assert_success(client.get("/api/config"))["timelapse"] == saved
+    assert_success(client.post("/api/timelapse/stop"))
+
+
+def test_v2_failed_replace_preserves_saved_config(app, client, monkeypatch):
+    config = app.extensions["cameraq_services"].config
+    saved = assert_success(client.put("/api/config/timelapse", json=v2_plan("manual")))
+    original = config.path.read_bytes()
+
+    def fail_replace(*args):
+        raise OSError("simulated storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("cameraq.config.os.replace", fail_replace)
+        with pytest.raises(OSError):
+            config.replace(config.propose_timelapse(v2_plan("auto")))
+    assert config.get().to_dict() == saved
+    assert config.path.read_bytes() == original

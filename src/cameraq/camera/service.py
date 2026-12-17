@@ -210,8 +210,8 @@ class CameraService:
         timelapse: bool = False,
         exposure_time_seconds: float = 0.0,
         timeout_seconds: float | None = None,
-        adaptive: bool = False,
-    ) -> float | None:
+        ceiling: float | None = None,
+    ) -> dict[str, Any] | None:
         with self._operation_lock:
             self._recover_worker_for_operation("image capture")
             self._require_available()
@@ -223,7 +223,7 @@ class CameraService:
                 if not timelapse:
                     self._state = "capturing_still"
             manual_still_exposure = not timelapse and exposure_time_seconds > 0
-            actual_exposure = None
+            frame_metadata = None
             capture_error: Exception | None = None
             exposure_restore_error: Exception | None = None
             try:
@@ -236,9 +236,9 @@ class CameraService:
                         exposure_time_seconds,
                     )
                 bounded_capture = getattr(self._backend, "capture_file_bounded", None)
-                adaptive_capture = getattr(self._backend, "capture_adaptive_file", None)
-                if adaptive and callable(adaptive_capture) and timeout_seconds is not None:
-                    actual_exposure = adaptive_capture(path, timeout_seconds)
+                metered_capture = getattr(self._backend, "capture_timelapse_file", None)
+                if timelapse and callable(metered_capture) and timeout_seconds is not None:
+                    frame_metadata = metered_capture(path, timeout_seconds, ceiling=ceiling)
                 elif timeout_seconds is not None and callable(bounded_capture):
                     bounded_capture(path, timeout_seconds)
                 else:
@@ -284,7 +284,7 @@ class CameraService:
                     else "idle"
                 )
 
-            return actual_exposure
+            return frame_metadata
 
     def recover_camera(self, exposure_time_seconds: float = 0.0) -> None:
         """Replace/reinitialize the backend and restore the active camera policy."""

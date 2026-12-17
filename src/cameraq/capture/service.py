@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from cameraq.camera.service import CameraService
-from cameraq.capture.adaptive_exposure import AdaptiveExposure, MIN_INTERVAL_SECONDS
+from cameraq.capture.adaptive_exposure import AdaptiveExposure, MIN_INTERVAL_SECONDS, scene_statistics
 from cameraq.capture.preview_video import PreviewVideoService
 from cameraq.config import (
     ConfigService,
@@ -317,6 +317,10 @@ class CaptureService:
     @staticmethod
     def _settings_status(settings: TimelapseConfig) -> dict[str, Any]:
         return {
+            "exposure_mode": settings.exposure_mode,
+            "lens_mm": settings.lens_mm,
+            "allow_skipped_slots": settings.allow_skipped_slots,
+            "nighttime_target_seconds": settings.nighttime_target_seconds,
             "total_frames": settings.estimated_frames,
             "estimated_frames": settings.estimated_frames,
             "interval_seconds": settings.interval_seconds,
@@ -719,7 +723,11 @@ class CaptureService:
                 else exposure_time_seconds
             )
             still_capture_settings = configured_capture.to_dict()
-            still_capture_settings["exposure_time_seconds"] = selected_exposure
+            still_capture_settings.update(
+                exposure_time_seconds=selected_exposure,
+                exposure_mode="manual" if selected_exposure else "auto",
+                nighttime_target_seconds=None, scheduled_start_at=None, allow_skipped_slots=False,
+            )
             mission = self._create_mission(
                 mission_name if mission_name is not None else "still-capture",
                 mission_type="still",
@@ -790,7 +798,7 @@ class CaptureService:
         *,
         timelapse: bool,
         exposure_time_seconds: float = 0.0,
-        adaptive: bool = False,
+        ceiling: float | None = None,
     ) -> dict[str, Any]:
         timeout_seconds = self._capture_timeout_seconds(exposure_time_seconds)
         policy = self._config.get().reliability
@@ -804,7 +812,7 @@ class CaptureService:
                 timelapse=timelapse,
                 exposure_time_seconds=exposure_time_seconds,
                 timeout_seconds=timeout_seconds,
-                adaptive=adaptive,
+                ceiling=ceiling,
             )
         except (_CaptureCancelled, _MissionDurationReached):
             raise
@@ -914,7 +922,7 @@ class CaptureService:
                     timelapse=timelapse,
                     exposure_time_seconds=exposure_time_seconds,
                     timeout_seconds=timeout_seconds,
-                    adaptive=adaptive,
+                    ceiling=ceiling,
                 )
             except (_CaptureCancelled, _MissionDurationReached):
                 raise
@@ -974,7 +982,7 @@ class CaptureService:
         timelapse: bool,
         exposure_time_seconds: float,
         timeout_seconds: float,
-        adaptive: bool,
+        ceiling: float | None,
     ) -> dict[str, Any]:
         if timelapse:
             with self._lock:
@@ -991,12 +999,12 @@ class CaptureService:
                 raise
         self._capture_operation_started(timeout_seconds)
         try:
-            actual_exposure = self._camera.capture_file(
+            frame_metadata = self._camera.capture_file(
                 temporary,
                 timelapse=timelapse,
                 exposure_time_seconds=exposure_time_seconds,
                 timeout_seconds=timeout_seconds,
-                adaptive=adaptive,
+                ceiling=ceiling,
             )
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise CameraQError("capture_failed", "Camera produced an empty image.", 500)
@@ -1019,7 +1027,7 @@ class CaptureService:
             "path": self._storage.display_path(final_path),
             "captured_at": captured_at,
             "frame_number": sequence,
-            **({"actual_exposure_seconds": actual_exposure} if adaptive else {}),
+            **(frame_metadata or {}),
         }
 
     def _record_capture_failure(
@@ -1094,10 +1102,23 @@ class CaptureService:
         details.append(detail)
         self._storage.update_active(recovery_attempt_details=details[-100:])
 
+    def validate_plan(self, settings: TimelapseConfig) -> None:
+        self._parse_scheduled_start(settings.scheduled_start_at, require_future=True)
+        shutter = settings.nighttime_target_seconds or settings.exposure_time_seconds
+        validate_timelapse_timing(settings.interval_seconds, shutter)
+        limits = self._camera.status().get("exposure_limits_seconds")
+        if shutter and limits and not limits[0] <= shutter <= limits[1]:
+            raise CameraQError("sensor_range", f"Sensor exposure range is {limits[0]}–{limits[1]} s.")
+        if shutter > settings.duration_seconds:
+            raise CameraQError("invalid_duration", "The exposure must fit inside the capture window.")
+        if shutter and settings.interval_seconds < 2 * shutter + 2 and not settings.allow_skipped_slots:
+            raise CameraQError("cadence_risk", "Increase the interval or accept possible skipped slots.")
+
     def start_timelapse(
         self,
         *,
         mission_name: str | None,
+        committed: dict[str, Any] | None = None,
         interval_seconds: Any = None,
         duration_hours: Any = None,
         duration_minutes: Any = None,
@@ -1117,6 +1138,12 @@ class CaptureService:
             if not isinstance(adaptive_exposure, bool):
                 raise CameraQError("invalid_exposure_mode", "adaptive_exposure must be a boolean.", 400)
             defaults = self._config.get().timelapse
+            if committed is not None:
+                if not defaults.exposure_mode or committed != defaults.to_dict():
+                    raise StateConflictError("configuration_changed", "Configuration changed. Reload and verify before starting.")
+                self.validate_plan(defaults)
+                adaptive_exposure = defaults.exposure_mode == "adaptive"
+                scheduled_start_at = defaults.scheduled_start_at
             settings_values: dict[str, Any] = {
                 "interval_seconds": defaults.interval_seconds
                 if interval_seconds is None
@@ -1140,7 +1167,7 @@ class CaptureService:
                 settings_values["frame_count"] = frame_count
             else:
                 settings_values["duration_seconds"] = defaults.duration_seconds
-            settings = TimelapseConfig.from_dict(settings_values)
+            settings = defaults if committed is not None else TimelapseConfig.from_dict(settings_values)
             validate_timelapse_timing(
                 settings.interval_seconds,
                 settings.exposure_time_seconds,
@@ -1162,8 +1189,9 @@ class CaptureService:
                 mission_type="timelapse",
                 timelapse_settings=settings,
             )
-            if adaptive_exposure:
-                mission = self._storage.update_active(adaptive_exposure=True)
+            mission = self._storage.update_active(
+                initial_capture_settings=settings.to_dict(), adaptive_exposure=adaptive_exposure,
+            )
             self._stop_event.clear()
             self._schedule_wake.clear()
             self._ended_monotonic = None
@@ -1518,6 +1546,13 @@ class CaptureService:
             changed_at = self._now_iso()
             capture_settings = dict(current.get("capture_settings") or {})
             capture_settings["exposure_time_seconds"] = selected
+            if capture_settings.get("exposure_mode"):
+                # A terminal override can specify seconds without a known lens.
+                mode = "manual" if selected else "auto"
+                capture_settings.update(
+                    exposure_mode=None if selected and not capture_settings.get("lens_mm") else mode,
+                    nighttime_target_seconds=None,
+                )
             exposure_changes = list(current.get("exposure_changes") or [])
             exposure_changes.append(
                 {
@@ -1535,6 +1570,8 @@ class CaptureService:
                 **({"adaptive_exposure": False} if overriding_adaptive else {}),
             )
             self._status["adaptive_exposure"] = False
+            self._status.update(exposure_mode="manual" if selected else "auto",
+                                nighttime_target_seconds=None, controller_state="Operator override")
             self._status["exposure_time_seconds"] = selected
             self._status["exposure_changes"] = exposure_changes
             self._logger.info(
@@ -1738,31 +1775,64 @@ class CaptureService:
 
     def _adaptive_controller(self, settings: TimelapseConfig) -> AdaptiveExposure:
         limits = self._camera.status().get("exposure_limits_seconds")
-        return AdaptiveExposure(settings.interval_seconds, limits)
+        return AdaptiveExposure(settings.interval_seconds, limits, settings.nighttime_target_seconds)
 
-    def _record_adaptive_frame(
-        self, controller: AdaptiveExposure, result: dict[str, Any]
+    def _record_exposure(
+        self, controller: AdaptiveExposure | None, result: dict[str, Any],
+        requested: float, elapsed: float, slot: int, settings: TimelapseConfig,
     ) -> None:
         image_path = self._config.project_root / result["path"]
-        actual = result["actual_exposure_seconds"]
+        actual = result.get("actual_exposure_seconds")
+        mode = "adaptive" if controller else "manual" if requested else "auto"
+        reading = {
+            "controller_state": "Fixed shutter" if requested else "Native metering",
+            "requested_exposure_seconds": requested,
+            "actual_exposure_seconds": actual,
+        }
         try:
-            reading = controller.observe(image_path, actual)
-            with self._lock:
-                active = self._status["adaptive_exposure"]
-                if active:
-                    self._status["actual_exposure_seconds"] = actual
-            row = {
-                "timestamp": result["captured_at"],
-                "frame_number": result["frame_number"],
-                "controller_active": active,
-                **reading,
-            }
-            with (image_path.parent.parent / "logs" / "adaptive-exposure.jsonl").open(
-                "a", encoding="utf-8"
-            ) as telemetry:
-                telemetry.write(json.dumps(row, separators=(",", ":")) + "\n")
+            if controller:
+                reading.update(controller.observe(image_path, actual))
+            else:
+                reading.update(scene_statistics(image_path))
         except (OSError, ValueError) as exc:
-            self._logger.warning("Adaptive exposure telemetry or metering failed: %s", exc)
+            reading["controller_state"] = "Metering unavailable"
+            self._logger.warning("Frame metering failed: %s", exc)
+        with self._lock:
+            # Include JPEG metering in the time consumed by this slot.
+            self._skip_missed_slots_locked(settings)
+            skipped = self._status["skipped_capture_slots"]
+            active = self._status["adaptive_exposure"]
+            if not self._status["exposure_changes"] or (
+                not controller and self._status["exposure_time_seconds"] == requested
+            ):
+                self._status.update(
+                    actual_exposure_seconds=actual,
+                    analogue_gain=result.get("analogue_gain"),
+                    controller_state=reading["controller_state"],
+                    target_reached=reading.get("target_reached"),
+                    exposure_limit=reading.get("exposure_limit"),
+                )
+        row = {
+            "timestamp": result["captured_at"],
+            "frame_number": result["frame_number"],
+            "slot_index": slot,
+            "skipped_slots_total": skipped,
+            "exposure_mode": mode,
+            "analogue_gain": result.get("analogue_gain"),
+            "digital_gain": result.get("digital_gain"),
+            "settling_frames_discarded": result.get("settling_frames_discarded"),
+            "capture_processing_seconds": round(elapsed, 6),
+            "controller_active": active,
+            "nighttime_target_seconds": controller.target if controller else None,
+            **reading,
+        }
+        # Keep the adaptive log path readable by existing Library and analysis clients.
+        filename = "adaptive-exposure.jsonl" if controller else "exposure.jsonl"
+        try:
+            with (image_path.parent.parent / "logs" / filename).open("a", encoding="utf-8") as log:
+                log.write(json.dumps(row, separators=(",", ":")) + "\n")
+        except OSError as exc:
+            self._logger.warning("Exposure telemetry write failed: %s", exc)
 
     def _run_timelapse(
         self,
@@ -1770,7 +1840,6 @@ class CaptureService:
         *,
         restoring: bool = False,
     ) -> None:
-        del restoring  # Slot recovery is derived before this worker starts.
         failed = False
         terminal_state = "completed"
         completion_reason = "scheduled_duration_reached"
@@ -1781,6 +1850,11 @@ class CaptureService:
                 controller = (
                     self._adaptive_controller(settings) if self._status["adaptive_exposure"] else None
                 )
+                if restoring and controller and controller.target:
+                    # Resume near the last shutter even after a nighttime restart.
+                    previous = (self._storage.active() or {}).get("adaptive_request_seconds")
+                    if isinstance(previous, (float, int)) and controller.minimum <= previous <= controller.maximum:
+                        controller.next_exposure = previous
             while True:
                 with self._lock:
                     self._ensure_frame_may_start_locked(0.0)
@@ -1822,17 +1896,18 @@ class CaptureService:
                     # restart never repeats or catches up the same slot.
                     self._status["next_capture_slot_index"] = slot_index + 1
                     self._storage.update_active(
-                        next_capture_slot_index=slot_index + 1
+                        next_capture_slot_index=slot_index + 1,
+                        **({"adaptive_request_seconds": frame_exposure} if adaptive_frame else {}),
                     )
                 capture_timeout = self._capture_timeout_seconds(frame_exposure)
                 self._set_expected_progress_deadline(target, capture_timeout)
+                capture_started = self._monotonic()
                 result = self._capture_frame(
                     timelapse=True,
                     exposure_time_seconds=frame_exposure,
-                    adaptive=adaptive_frame,
+                    ceiling=controller.target if adaptive_frame else None,
                 )
-                if adaptive_frame:
-                    self._record_adaptive_frame(controller, result)
+                elapsed = self._monotonic() - capture_started
                 with self._lock:
                     self._status["frames_captured"] = result["frame_number"]
                     self._status["captured_frames"] = result["frame_number"]
@@ -1842,7 +1917,10 @@ class CaptureService:
                         "frame_number"
                     ]
                     self._status["consecutive_capture_failures"] = 0
-                    self._skip_missed_slots_locked(settings)
+                self._record_exposure(
+                    controller if adaptive_frame else None, result,
+                    frame_exposure, elapsed, slot_index, settings,
+                )
                 self._logger.info(
                     "Time-lapse frame captured: %s (slot=%s).",
                     result["path"],

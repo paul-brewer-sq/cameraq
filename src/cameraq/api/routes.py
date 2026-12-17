@@ -176,6 +176,11 @@ def update_timelapse_config():
     allow_fields(
         data,
         {
+            "exposure_mode",
+            "lens_mm",
+            "nighttime_target_seconds",
+            "scheduled_start_at",
+            "allow_skipped_slots",
             "interval_seconds",
             "duration_hours",
             "duration_minutes",
@@ -186,7 +191,11 @@ def update_timelapse_config():
         },
     )
     runtime = services()
+    if "exposure_mode" in data and data["exposure_mode"] is None:
+        raise CameraQError("invalid_exposure_mode", "Select an exposure mode.", 400)
     candidate = runtime.config.propose_timelapse(data)
+    if candidate.timelapse.exposure_mode:
+        runtime.capture.validate_plan(candidate.timelapse)
     runtime.update_non_camera_config(candidate)
     runtime.logging.get_logger("config").info("Time-lapse configuration updated.")
     return success(candidate.to_dict())
@@ -195,6 +204,17 @@ def update_timelapse_config():
 @api.post("/timelapse/start")
 def timelapse_start():
     data = json_body(required=False)
+    if set(data) <= {"mission_name"}:
+        plan = services().config.get().timelapse
+        if plan.exposure_mode:
+            data["committed"] = plan.to_dict()
+    if "committed" in data:
+        allow_fields(data, {"committed", "mission_name"})
+        if not isinstance(data["committed"], dict):
+            raise CameraQError("invalid_configuration", "Select a saved configuration.", 400)
+        return success(services().capture.start_timelapse(
+            mission_name=data.get("mission_name"), committed=data["committed"],
+        ), 201)
     allow_fields(
         data,
         {

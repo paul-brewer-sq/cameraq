@@ -36,3 +36,40 @@ def test_adaptive_exposure_respects_readout_budget_sensor_limit_and_deadband(tmp
     assert seed["exposure_limit"] == "maximum"
     assert seed["next_exposure_seconds"] == controller.maximum
     assert controller.observe(path, None)["adjustment_ev"] == 0
+
+
+def test_v2_responds_smoothly_to_twilight_and_recovers_after_light(tmp_path):
+    path = tmp_path / "scene.jpg"
+    control = AdaptiveExposure(30, (0.00011, 694), target=15)
+
+    def meter(level, frames):
+        Image.new("RGB", (160, 120), (level,) * 3).save(path)
+        rows = [control.observe(path, control.next_exposure or 0.008) for _ in range(frames)]
+        assert all(abs(row["adjustment_ev"]) <= 0.100001 for row in rows)
+        assert all(row["next_exposure_seconds"] <= 15 for row in rows)
+        return rows
+
+    assert meter(82, 15)[-1]["next_exposure_seconds"] == 0.008
+    assert meter(40, 15)[-1]["adjustment_ev"] > 0
+    assert meter(200, 10)[-1]["adjustment_ev"] < 0
+    for level in [42, 96, 52, 90, 60, 75, 45, 30, 20, 12]:
+        meter(level, 2)
+    assert meter(1, 160)[-1]["target_reached"]
+    assert control.next_exposure == 15
+    assert meter(240, 4)[-1]["adjustment_ev"] < 0
+    assert meter(1, 45)[-1]["target_reached"]
+
+
+def test_v2_highlight_guard_responds_to_channel_clipping(tmp_path):
+    path = tmp_path / "sunset.png"
+    scene = Image.new("RGB", (160, 120), (82, 82, 82))
+    scene.paste((255, 80, 0), (0, 0, 40, 120))
+    scene.save(path)
+    control = AdaptiveExposure(45, (0.00011, 694), target=15)
+    control.observe(path, 0.008)
+    row = control.observe(path, 0.008)
+    assert row["highlight_fraction"] == pytest.approx(0.25)
+    assert row["controller_state"] == "Protecting highlights"
+    assert row["adjustment_ev"] < 0
+    with pytest.raises(ValueError):
+        AdaptiveExposure(45, (0.001, 1), target=15)

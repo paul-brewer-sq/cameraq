@@ -10,6 +10,7 @@ from cameraq.camera.mock_backend import MockCameraBackend
 from cameraq.camera.service import CameraService
 from cameraq.capture import CaptureService
 from cameraq.config import AppConfig, ConfigService
+from cameraq.errors import StateConflictError
 from cameraq.logging_service import LoggingService
 from cameraq.storage import StorageService
 from cameraq.system import SystemService
@@ -29,6 +30,8 @@ class RuntimeServices:
         self._shutdown_complete = False
 
     def update_camera_config(self, candidate: AppConfig) -> None:
+        if self.capture.status()["state"] in self.capture.ACTIVE_STATES:
+            raise StateConflictError("camera_busy", "Image settings are locked for this mission.")
         previous = self.config.get()
         was_previewing = self.camera.preview_active
         try:
@@ -68,7 +71,7 @@ class RuntimeServices:
     def update_non_camera_config(self, candidate: AppConfig) -> None:
         self.config.replace(candidate)
         active = self.storage.active()
-        if active is not None and active["status"] in self.storage.CAPTURE_STATUSES:
+        if active and active.get("mission_type") == "manual" and active["status"] in self.storage.CAPTURE_STATUSES:
             try:
                 self.storage.update_active(capture_settings=candidate.timelapse.to_dict())
             except Exception:

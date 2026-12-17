@@ -7,7 +7,7 @@ CameraQ capabilities include:
 - Browser-based MJPEG preview with a backend-driven stateful control
 - Optional browser-only Rule of Thirds preview overlay
 - JPEG still capture with native automatic exposure or a fixed shutter time
-- Experimental [Adaptive Exposure V1](docs/adaptive-exposure.md) for gradual shutter changes during time-lapse
+- [Exposure Control V2](docs/adaptive-exposure.md) with native Auto, fixed Manual and experimental Adaptive time-lapse, saved plans and per-frame telemetry
 - Nonblocking, interruptible time-lapse capture with duration-based planning, manual exposure, scheduled local-time start, countdown, remaining time, and ETA
 - Automatic asynchronous 1080p H.264 preview-video generation after a successful time-lapse
 - Image and orientation settings shared by preview and saved media
@@ -204,13 +204,15 @@ remain available.
 
 ## Time-Lapse Workflow
 
-Select **Auto** for experimental [Adaptive Exposure V1](docs/adaptive-exposure.md)
-or **Fixed** to enter a shutter time in seconds. Auto time-lapse requires an interval
-of at least 1 second. Fixed time-lapse requires the interval to be at least as long
-as the exposure. Set a positive duration in whole hours and minutes on Control.
-API callers can continue to use numeric zero for native auto and opt into
-adaptive time-lapse explicitly. Auto stills use native camera metering.
-A fixed still temporarily applies the selected exposure and restores auto afterward.
+Choose **Auto** for native metering, **Manual** for a fixed shutter, or experimental
+**Adaptive** for changing light with an operator-set night ceiling. Choose the lens
+for Manual or Adaptive. Set the interval, duration and start time. Press **Set Capture
+Configuration**, verify **Camera Configuration**, then press **Begin Timelapse**.
+Discard edits restores the saved plan. A scheduled or active mission keeps its own settings.
+The previous Auto time-lapse used V1. Review old settings before starting from Control.
+See [Exposure Control V2](docs/adaptive-exposure.md) for migration, timing and telemetry.
+For a still, Manual temporarily applies the displayed shutter and restores auto afterward.
+All other stills use native camera metering.
 The Rule of Thirds overlay is browser-only.
 
 The backend estimates capture opportunities using the greater of the interval and

@@ -157,3 +157,34 @@ test("missing DOM diagnostics name the function, variable, element, and stack", 
   );
   assert.doesNotMatch(result.toast, /\bat\b|Error:|app\.js:/);
 });
+
+test("draft shutter and lens cannot launch or change a saved Adaptive mission", () => {
+  const context = vm.createContext({
+    assert, makeElement, uiNames,
+    document: { addEventListener() {}, createElement: makeElement },
+  });
+  vm.runInContext(`${appSource}
+    for (const name of uiNames) ui[name] = makeElement();
+    state.camera = {available: true};
+    populateConfig({
+      image: {jpeg_quality: 100, width: 4056, height: 3040, format: 'jpeg'},
+      timelapse: {exposure_mode: 'adaptive', lens_mm: 6, nighttime_target_seconds: 15,
+        interval_seconds: 45, duration_hours: 10, duration_minutes: 0}
+    });
+    assert.equal(ui.timelapseToggle.disabled, false);
+    ui.focalLength.value = "25";
+    editSettings();
+    assert.equal(ui.exposureTimeSeconds.value, 15);
+    ui.intervalSeconds.value = "30";
+    editSettings();
+    assert.equal(validateCaptureSettings(), false);
+    ui.allowSkips.checked = true;
+    assert.equal(validateCaptureSettings(), true);
+    assert.equal(validateTimelapseStart(), false);
+    assert.equal(ui.timelapseToggle.disabled, true);
+    assert.equal(state.config.timelapse.lens_mm, 6);
+    populateConfig(state.config);
+    assert.equal(ui.intervalSeconds.value, 45);
+    assert.equal(validateTimelapseStart(), true);
+  `, context);
+});

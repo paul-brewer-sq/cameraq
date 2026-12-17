@@ -243,3 +243,40 @@ def test_picamera_discards_queued_frames_until_manual_exposure_is_active(
         "capture",
     ]
     assert target.read_bytes() == b"jpeg"
+
+
+def test_timelapse_saves_settled_request_and_its_metadata(config_service, tmp_path):
+    from unittest.mock import Mock
+
+    for requested, observed, ceiling in (
+        (11, [1000, 10_999_990], None),
+        (0, [20000, 10000], 0.01),
+        (0, [8000], None),
+        (15, [15_000_001, 14_999_999], 15),
+    ):
+        backend = Picamera2Backend()
+        backend._config = config_service.get()
+        backend._started = True
+        camera = backend._camera = Mock()
+        requests = [Mock() for _ in observed]
+        for request, exposure in zip(requests, observed):
+            request.get_metadata.return_value = {
+                "ExposureTime": exposure, "AnalogueGain": 1.25, "DigitalGain": 1.1,
+            }
+        camera.capture_request.side_effect = requests
+        backend.set_exposure(requested)
+        result = backend.capture_timelapse_file(tmp_path / "test.jpg", ceiling=ceiling)
+        assert result == {
+            "actual_exposure_seconds": observed[-1] / 1e6,
+            "analogue_gain": 1.25, "digital_gain": 1.1,
+            "settling_frames_discarded": len(requests) - 1,
+        }
+        for request in requests:
+            request.release.assert_called_once()
+        for request in requests[:-1]:
+            request.save.assert_not_called()
+        requests[-1].save.assert_called_once()
+        camera.capture_metadata.assert_not_called()
+        camera.capture_file.assert_not_called()
+        if ceiling and not requested:
+            assert camera.set_controls.call_args.args[0]["ExposureTime"] == 10000

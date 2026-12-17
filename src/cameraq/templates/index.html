@@ -122,22 +122,30 @@
               <span id="job-state" class="mini-state neutral">Idle</span>
             </div>
 
-            <form id="timelapse-form" class="capture-settings-form">
+            <form id="timelapse-form" class="capture-settings-form" novalidate>
+              <div class="mode-selector" id="exposure-mode" role="group" aria-label="Exposure mode">
+                <button type="button" data-mode="auto" aria-pressed="false">Auto<span>Daytime</span></button>
+                <button type="button" data-mode="manual" aria-pressed="false">Manual<span>Nighttime</span></button>
+                <button type="button" data-mode="adaptive" aria-pressed="false">Adaptive<span>Day to night</span></button>
+              </div>
+              <p id="mode-description" class="settings-note"></p>
               <div class="capture-settings-grid">
                 <label>
-                  <span>Exposure Time</span>
-                  <select id="exposure-mode">
-                    <option value="auto">Auto</option>
-                    <option value="fixed">Fixed</option>
+                  <span>Installed lens</span>
+                  <select id="focal-length" name="focal_length">
+                    <option value="">Unspecified</option>
+                    {% for length in (6, 8, 12, 16, 25) %}
+                    <option value="{{ length }}">{{ length }} mm</option>
+                    {% endfor %}
                   </select>
                 </label>
                 <label id="fixed-exposure-label" hidden>
-                  <span>Fixed exposure</span>
+                  <span id="shutter-label">Fixed exposure</span>
                   <span class="input-with-unit"><input id="exposure-time-seconds" type="number" min="0.000001" max="86400" step="any" value="1" required disabled><span>s</span></span>
                 </label>
                 <label>
                   <span>Capture Interval</span>
-                  <span class="input-with-unit"><input id="interval-seconds" name="interval_seconds" type="number" min="0.1" max="86400" step="0.1" required><span>s</span></span>
+                  <span class="input-with-unit"><input id="interval-seconds" name="interval_seconds" type="number" min="0.1" max="86400" step="any" required><span>s</span></span>
                 </label>
                 <fieldset class="compact-duration">
                   <legend>Duration</legend>
@@ -155,14 +163,17 @@
                   <span>Raspberry Pi local date and time</span>
                   <input id="scheduled-start-at" name="scheduled_start_at" type="datetime-local" step="1">
                 </label>
-                <button class="button save-settings-button" type="submit">Save Settings</button>
               </div>
-
+              <div id="shutter-guide" class="shutter-guide" hidden>
+                <span id="exposure-recommendation"></span>
+                <button type="button" class="text-button" id="apply-recommendation">Use recommendation</button>
+                <span id="sensor-range"></span>
+              </div>
+              <label id="cadence-warning" class="cadence-warning" hidden>
+                <input type="checkbox" id="allow-skips">
+                <span id="cadence-copy"></span>
+              </label>
               <div class="capture-settings-footer">
-                <p class="settings-note">
-                  <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v6M12 7h.01"></path></svg>
-                  Auto adjusts exposure during a timelapse. For a still, Auto uses the camera meter.
-                </p>
                 <dl class="capture-estimates" aria-live="polite">
                   <div><dt>Estimated frames</dt><dd id="estimated-frames">—</dd></div>
                   <div><dt>Capture</dt><dd id="estimated-capture-duration">—</dd></div>
@@ -170,19 +181,12 @@
                 </dl>
               </div>
               <p id="timelapse-validation" class="inline-error" hidden></p>
+              <div class="commit-row">
+                <span id="commit-status" role="status"></span>
+                <button type="button" class="text-button" id="discard-settings">Discard edits</button>
+                <button type="submit" class="button primary" id="commit-settings">Set Capture Configuration</button>
+              </div>
             </form>
-
-            <div class="advanced-planning">
-              <label for="focal-length">Focal-length helper</label>
-              <select id="focal-length" name="focal_length">
-                <option value="6">6 mm</option>
-                <option value="8">8 mm</option>
-                <option value="12">12 mm</option>
-                <option value="16">16 mm</option>
-                <option value="25">25 mm</option>
-              </select>
-              <p id="exposure-recommendation"></p>
-            </div>
           </section>
 
           <section id="log-panel" class="appliance-card log-panel" aria-labelledby="log-heading">
@@ -239,6 +243,15 @@
               </dl>
               <p id="job-local-clock" class="local-clock">Raspberry Pi local time</p>
             </div>
+          </section>
+
+          <section class="appliance-card status-card" aria-labelledby="configuration-heading">
+            <div class="card-heading">
+              <h2 id="configuration-heading">Camera Configuration</h2>
+              <span id="configuration-status" class="mini-state neutral">Loading</span>
+            </div>
+            <div id="active-configuration" hidden></div>
+            <div id="saved-configuration"></div>
           </section>
 
           <section id="system-panel" class="appliance-card status-card system-status-card" aria-labelledby="system-status-heading">
