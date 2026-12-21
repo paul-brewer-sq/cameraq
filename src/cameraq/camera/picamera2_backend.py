@@ -22,6 +22,7 @@ EXPOSURE_SETTLE_MINIMUM_SECONDS = 3.0
 EXPOSURE_SETTLE_FRAME_MULTIPLIER = 4.0
 EXPOSURE_TOLERANCE_RATIO = 0.02
 EXPOSURE_TOLERANCE_MINIMUM_MICROSECONDS = 1_000
+IMX477_FULL_RES_LINE_US = 28  # Rounded up from the measured 27–28 µs step.
 
 
 class OrientedPreviewOutput(io.BufferedIOBase):
@@ -224,6 +225,13 @@ class Picamera2Backend:
         target = round(self._exposure_time_seconds * 1e6)
         # Short exposures need tighter tolerances than the legacy still path.
         tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
+        # Reapplying a native IMX477 reading can round down one line. Only
+        # account for that shortfall, keeping the upper bound and ceiling intact.
+        line_us = 0
+        if self._info.get("model") == "imx477" and self._config is not None:
+            image = self._config.image
+            if (image.width, image.height) == (4056, 3040):
+                line_us = IMX477_FULL_RES_LINE_US
         deadline = time.monotonic() + max(
             EXPOSURE_SETTLE_MINIMUM_SECONDS,
             self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
@@ -243,7 +251,10 @@ class Picamera2Backend:
                         self._apply_exposure_controls(ceiling)
                     discarded += 1
                     continue
-                if target and (observed is None or abs(observed - target) > tolerance):
+                if target and (
+                    observed is None
+                    or not target - max(tolerance, line_us) <= observed <= target + tolerance
+                ):
                     discarded += 1
                     continue
                 if self._software_orientation:

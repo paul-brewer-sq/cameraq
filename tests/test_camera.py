@@ -280,3 +280,30 @@ def test_timelapse_saves_settled_request_and_its_metadata(config_service, tmp_pa
         camera.capture_file.assert_not_called()
         if ceiling and not requested:
             assert camera.set_controls.call_args.args[0]["ExposureTime"] == 10000
+
+
+def test_imx477_short_exposure_round_trip(config_service, tmp_path):
+    """Native metering values can round down by one sensor line on reapplication."""
+    from unittest.mock import Mock
+
+    config = config_service.get()
+    for target, actual in ((525, 497), (607, 580), (1022, 994), (1050, 1022)):
+        backend = Picamera2Backend()
+        backend._config = replace(config, image=replace(config.image, width=4056, height=3040))
+        backend._info = {"model": "imx477"}
+        backend._started = True
+        camera = backend._camera = Mock()
+        requests = [Mock() for _ in range(4)]
+        for request, exposure in zip(requests, (target - 29, target + 26, target + 1, actual)):
+            request.get_metadata.return_value = {"ExposureTime": exposure}
+        camera.capture_request.side_effect = requests
+        backend.set_exposure(target / 1e6)
+        # Use a strict ceiling on the third candidate, even within normal tolerance.
+        result = backend.capture_timelapse_file(tmp_path / "frame.jpg", ceiling=target / 1e6)
+        assert result["actual_exposure_seconds"] == actual / 1e6
+        assert result["settling_frames_discarded"] == 3
+        for request in requests:
+            request.release.assert_called_once()
+        for request in requests[:-1]:
+            request.save.assert_not_called()
+        requests[-1].save.assert_called_once()
