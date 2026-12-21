@@ -386,7 +386,7 @@ class StorageService:
                 preview_state = metadata.get("preview_video_state")
                 if (metadata.get("status") == "completed"
                         and metadata.get("uhd_state") in {"pending", "queued", "processing"}):
-                    interrupted.append(metadata)
+                    missions.append(metadata)
                 elif metadata.get("status") == "generating_preview" or preview_state in {
                     "queued",
                     "processing",
