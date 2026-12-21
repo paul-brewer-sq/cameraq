@@ -251,6 +251,7 @@ let encoding = false;
 
 function updateProducts(item, card) {
   const { actions, remove, hold, product, status, specs, download } = card;
+  card.storageValue.textContent = formatBytes(item.total_bytes);
   remove.disabled = Boolean(item.deletion_hold);
   hold.hidden = !item.deletion_hold;
   hold.textContent = item.deletion_hold || "";
@@ -383,13 +384,14 @@ function render(items) {
     content.className = "capture-details";
     const details = document.createElement("dl");
     details.className = "capture-metadata";
+    const storage = isVideo ? detail("Mission storage", "") : null;
     if (isVideo) {
       details.classList.add("mission-metrics");
       details.append(
         detail("Capture duration", formatDuration(item.capture_duration)),
         detail("Original images", item.frame_count.toLocaleString()),
         detail("Video playback", formatDuration(item.video.duration)),
-        detail("Mission storage", formatBytes(item.total_bytes)),
+        storage,
       );
     } else {
       details.append(
@@ -426,7 +428,8 @@ function render(items) {
       hold.className = "mission-hold";
       const specs = document.createElement("dl");
       specs.className = "capture-metadata";
-      const view = { actions, remove, product, status, hold, specs, download, item };
+      const view = { actions, remove, product, status, hold, specs, download, item,
+        storageValue: storage.lastElementChild };
       missionCards.set(item.mission_id, view);
       updateProducts(item, view);
       actions.append(product);

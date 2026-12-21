@@ -188,3 +188,33 @@ test("draft shutter and lens cannot launch or change a saved Adaptive mission", 
     assert.equal(validateTimelapseStart(), true);
   `, context);
 });
+
+test("the open mission card updates storage and releases the hold when 4K finishes", () => {
+  function element() {
+    const node = makeElement();
+    node.append = (...children) => { node.lastElementChild = children.at(-1); };
+    return node;
+  }
+  const context = vm.createContext({
+    document: { getElementById: element, createElement: element, addEventListener() {} },
+    setInterval() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(projectRoot, "src/cameraq/static/library.js"), "utf8"), context);
+  const item = {
+    mission_id: "test", media_type: "mission", status: "completed", captured_at: "2026-01-01",
+    filename: "preview_1080p.mp4", frame_count: 30, video: { height: 1080 },
+    uhd_state: "processing", uhd_frames: 12, deletion_hold: "Encoding", total_bytes: 1024,
+  };
+  context.render([item]);
+  const card = vm.runInContext('missionCards.get("test")', context);
+  assert.equal(card.storageValue.textContent, "1.0 KB");
+  assert.equal(card.remove.disabled, true);
+  assert.equal(card.product.lastElementChild.value, 12);
+  context.updateProducts({
+    ...item, total_bytes: 2048, deletion_hold: null, uhd_state: "completed",
+    uhd: { width: 3840, height: 2160, frames: 30, bytes: 1024, codec: "h264", fps: 30 },
+  }, card);
+  assert.equal(card.product.lastElementChild.textContent, "Download 4K");
+  assert.equal(card.storageValue.textContent, "2.0 KB");
+  assert.equal(card.remove.disabled, false);
+});
