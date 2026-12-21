@@ -358,13 +358,36 @@ class StorageService:
             raise CameraQError("media_not_found", "Media was not found.", 404) from exc
         return selected
 
+    def uhd_sources(self, mission_id: str) -> tuple[Path, int]:
+        folder = self._root / mission_id
+        images = folder / "images"
+        if (not MISSION_ID.fullmatch(mission_id) or folder.is_symlink()
+                or (folder / "mission.json").is_symlink() or images.is_symlink()):
+            raise CameraQError("unsafe_mission", "Invalid mission path.", 409)
+        metadata = self.mission(mission_id)
+        if (metadata.get("mission_id", mission_id) != mission_id
+                or metadata.get("mission_type") != "timelapse" or metadata.get("status") != "completed"
+                or metadata.get("preview_video_state") in {"queued", "processing"}):
+            raise CameraQError("mission_busy", "4K requires a completed time-lapse.", 409)
+        files = sorted(images.glob("frame_*.jpg"))
+        expected = metadata.get("captured_frames", metadata.get("frames_captured", metadata.get("frame_count", len(files))))
+        if not files or len(files) != expected or any(
+            f.name != f"frame_{i:06d}.jpg" or f.is_symlink() or not f.is_file() or not f.stat().st_size
+            for i, f in enumerate(files, 1)
+        ):
+            raise CameraQError("invalid_sequence", "Missing or incomplete original JPEG sequence.", 409)
+        return images, len(files)
+
     def interrupted_preview_missions(self) -> list[dict[str, Any]]:
         missions: list[dict[str, Any]] = []
         for metadata_path in self._root.glob("*/mission.json"):
             try:
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 preview_state = metadata.get("preview_video_state")
-                if metadata.get("status") == "generating_preview" or preview_state in {
+                if (metadata.get("status") == "completed"
+                        and metadata.get("uhd_state") in {"pending", "queued", "processing"}):
+                    interrupted.append(metadata)
+                elif metadata.get("status") == "generating_preview" or preview_state in {
                     "queued",
                     "processing",
                 }:

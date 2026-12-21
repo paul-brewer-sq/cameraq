@@ -20,6 +20,7 @@ from cameraq.errors import CameraQError
 
 PROTECTED_MISSION = "2026-12-02_212850_timelapse"
 MISSION_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}_[A-Za-z0-9_-]+")
+UHD_FILENAME = "viewing_4k.mp4"
 TERMINAL = {"completed", "cancelled", "failed"}
 PROCESSING = {"queued", "processing", "pending", "encoding"}
 
@@ -42,7 +43,8 @@ def deletion_hold(mission_id: str, metadata: dict[str, Any]) -> str | None:
     if mission_id == PROTECTED_MISSION:
         return "Protected for archive transfer. Operator release is required."
     if (metadata.get("status") not in TERMINAL
-            or metadata.get("preview_video_state") in PROCESSING):
+            or metadata.get("preview_video_state") in PROCESSING
+            or metadata.get("uhd_state") in PROCESSING):
         return "Mission is active, scheduled, processing, or has no confirmed terminal state."
     return None
 
@@ -51,11 +53,11 @@ def regular(path: Path) -> bool:
     return not path.is_symlink() and path.is_file()
 
 
-def media_info(path: Path) -> dict[str, Any]:
+def media_info(path: Path, *, count: bool = False) -> dict[str, Any]:
     try:
         output = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height,codec_name,avg_frame_rate,duration:format=duration",
+             "-show_entries", "stream=width,height,codec_name,avg_frame_rate,duration,nb_frames:format=duration",
              "-of", "json", str(path)],
             capture_output=True, check=True, timeout=5,
         )
@@ -77,9 +79,22 @@ def media_info(path: Path) -> dict[str, Any]:
             result["fps"] = number(float(Fraction(video["avg_frame_rate"])))
         except (ValueError, KeyError, ZeroDivisionError, TypeError):
             pass
+        if count:
+            try:
+                result["frames"] = int(video.get("nb_frames", 0))
+            except (ValueError, TypeError):
+                result["frames"] = None
         return result
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
         return {}
+
+
+def valid_uhd(info: dict, frames: int) -> bool:
+    return bool(
+        frames > 0 and info.get("frames") == frames and info.get("codec") == "h264"
+        and info.get("width") == 3840 and info.get("height") == 2160
+        and info.get("fps") == 30 and abs((info.get("duration") or 0) - frames / 30) < 0.01
+    )
 
 
 def exposure_info(folder: Path, metadata: dict[str, Any], settings: dict[str, Any]):
@@ -160,16 +175,26 @@ class MissionLibrary:
 
         originals.sort()
         middle = originals[len(originals) // 2][0] if originals else None
-        preview = None
+        preview = uhd = None
+        uhd_video = None
         video = {}
+        recorded = metadata.get("captured_frames", metadata.get("frames_captured", metadata.get("frame_count")))
+        count = recorded if type(recorded) is int and recorded > 0 else len(originals)
         if not deletion_hold_for_processing(metadata):
             preferred = folder / "images" / self._storage.PREVIEW_VIDEO_FILENAME
             candidates = sorted(previews, key=lambda row: (row[0] == preferred, row[1]), reverse=True)
             for candidate, _ in candidates:
-                video = media_info(candidate)
-                if video or (candidate == preferred and metadata.get("preview_video_state") == "completed"):
-                    preview = candidate
-                    break
+                if candidate.name.startswith("."):
+                    continue
+                info = media_info(candidate, count=True)
+                if candidate.name == UHD_FILENAME or (info.get("width"), info.get("height")) == (3840, 2160):
+                    if valid_uhd(info, count) and (uhd is None or candidate.name == UHD_FILENAME):
+                        uhd = candidate
+                        uhd_video = dict(info, bytes=candidate.stat().st_size, filename=candidate.name)
+                    continue
+                if preview is None and (info or (candidate == preferred and metadata.get("preview_video_state") == "completed")):
+                    info.pop("frames", None)
+                    preview, video = candidate, info
         resolution = metadata.get("resolution")
         if middle and not (isinstance(resolution, dict) and resolution.get("width") and resolution.get("height")):
             try:
@@ -210,6 +235,10 @@ class MissionLibrary:
             "thumbnail": bool(source),
             "original_resolution": resolution,
             "filename": preview.name if preview else None,
+            "uhd": uhd_video,
+            "uhd_state": ("completed" if uhd else
+                          "missing" if metadata.get("uhd_state") == "completed" else metadata.get("uhd_state")),
+            "uhd_error": metadata.get("uhd_error") if not uhd else None,
             "preview_bytes": preview.stat().st_size if preview else None,
             "video": video,
             "exposure_mode": mode,
@@ -220,8 +249,8 @@ class MissionLibrary:
             "skipped_slots": number(metadata.get("skipped_capture_slots")),
             "deletion_hold": deletion_hold(folder.name, metadata),
         }
-        self._entries[folder.name] = (stamp, now, item, source, preview)
-        return item, source, preview
+        self._entries[folder.name] = (stamp, now, item, source, preview, uhd)
+        return item, source, preview, uhd
 
     def catalog(self):
         stills = self._storage.list_captures()
@@ -259,7 +288,7 @@ class MissionLibrary:
             with self._lock:
                 entry = self._entry(self._storage.root / mission_id)
                 if entry and entry[1]:
-                    item, source, _ = entry
+                    item, source, _, _ = entry
                     stat = source.stat()
                     key = (source, stat.st_mtime_ns, stat.st_size)
                     saved = self._posters.get(mission_id)
@@ -289,6 +318,16 @@ class MissionLibrary:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             self._storage._logger.warning("Unable to create thumbnail for %s: %s", mission_id, error)
         raise CameraQError("thumbnail_unavailable", "Mission thumbnail is unavailable.", 404)
+
+    def viewing_copy(self, mission_id: str) -> Path | None:
+        if MISSION_ID.fullmatch(mission_id):
+            with self._lock:
+                entry = self._entry(self._storage.root / mission_id)
+                if entry and entry[3]:
+                    path = entry[3]
+                    if not path.parent.is_symlink() and regular(path):
+                        return path
+        return None
 
     def preview(self, mission_id: str) -> Path:
         if MISSION_ID.fullmatch(mission_id):

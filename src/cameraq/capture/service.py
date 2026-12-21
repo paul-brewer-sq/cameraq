@@ -80,8 +80,11 @@ class CaptureService:
             update_callback=self._preview_video_updated,
             ffmpeg_locator=ffmpeg_locator,
             process_factory=preview_process_factory,
+            initially_held=True,
         )
+        self._scheduled_video_hold = False
         self._restore_persisted_mission()
+        self._preview_video.resume_after_capture()
         self._watchdog_thread = threading.Thread(
             target=self._watchdog_loop,
             name="cameraq-mission-watchdog",
@@ -661,6 +664,13 @@ class CaptureService:
                 failure_code="mission_recovery_failed",
                 failure_message=str(exc),
             )
+
+    def library_catalog(self) -> dict:
+        return self._preview_video.add_progress(self._storage.library.catalog())
+
+    def generate_uhd(self, mission_id: str) -> None:
+        with self._lock:
+            self._preview_video.request_uhd(mission_id)
 
     def delete_library_mission(self, mission_id: str) -> dict[str, Any]:
         # Capture finalization marks the preview queued under this same lock
@@ -1283,6 +1293,8 @@ class CaptureService:
     def _start_scheduler_thread(
         self, settings: TimelapseConfig, scheduled: datetime
     ) -> None:
+        self._preview_video.suspend_for_capture()
+        self._scheduled_video_hold = True
         self._thread = threading.Thread(
             target=self._await_scheduled_start,
             args=(settings, scheduled),
@@ -1404,7 +1416,11 @@ class CaptureService:
             partial_preview=False,
             completion_reason=None,
         )
-        self._preview_video.suspend_for_capture()
+        # A scheduled mission already holds the encoder until capture ends.
+        if self._scheduled_video_hold:
+            self._scheduled_video_hold = False
+        else:
+            self._preview_video.suspend_for_capture()
         try:
             self._camera.begin_timelapse(settings.exposure_time_seconds)
             camera_started = True
@@ -1738,9 +1754,13 @@ class CaptureService:
                 ),
                 "preview_video_error": preview_error,
                 "preview_generation_queued": should_queue_preview,
+                "uhd_state": "pending" if should_queue_preview and capture_completed else None,
                 "preview_generation_queued_at": queued_at,
             }
             metadata = self._storage.update_active(**values)
+            if self._scheduled_video_hold:
+                self._scheduled_video_hold = False
+                self._preview_video.resume_after_capture()
             self._ended_monotonic = self._monotonic()
             self._stop_deadline_monotonic = None
             self._progress_deadline_monotonic = None

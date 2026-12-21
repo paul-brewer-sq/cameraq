@@ -246,7 +246,77 @@ function openMissionDelete(item, timestamp) {
   deleteDialog.showModal();
 }
 
+const missionCards = new Map();
+let encoding = false;
+
+function updateProducts(item, card) {
+  const { actions, remove, hold, product, status, specs, download } = card;
+  remove.disabled = Boolean(item.deletion_hold);
+  hold.hidden = !item.deletion_hold;
+  hold.textContent = item.deletion_hold || "";
+  download.hidden = !item.filename;
+  download.href = mediaUrl(item, "/download");
+  status.hidden = true;
+  product.replaceChildren();
+  specs.replaceChildren();
+  if (item.uhd) {
+    const link = document.createElement("a");
+    link.className = "button primary";
+    link.textContent = "Download 4K";
+    link.href = `${missionUrl(item)}/4k/download`;
+    product.append(link);
+    specs.append(
+      detail("4K resolution", resolution(item.uhd)),
+      detail("4K codec", `${item.uhd.codec.toUpperCase()} · ${item.uhd.fps} fps`),
+      detail("4K file size", formatBytes(item.uhd.bytes)),
+      detail("4K frames", item.uhd.frames.toLocaleString()),
+    );
+  } else if (["pending", "queued", "processing"].includes(item.uhd_state)) {
+    const meter = document.createElement("progress");
+    meter.max = item.frame_count || 1;
+    meter.setAttribute("aria-label", "4K encoding");
+    const frames = item.uhd_frames || 0;
+    if (frames) meter.value = frames;
+    const label = item.uhd_paused ? "4K waiting for camera" :
+      item.uhd_state === "pending" ? "4K follows preview" :
+      item.uhd_state === "queued" ? "4K queued" :
+      frames >= item.frame_count ? "Verifying 4K" : "Encoding 4K";
+    status.hidden = false;
+    status.className = "uhd-status";
+    status.textContent = frames ? `${label} · ${frames.toLocaleString()} / ${item.frame_count.toLocaleString()} frames` : label;
+    product.append(meter);
+  } else if (item.status === "completed" && item.frame_count) {
+    const generate = document.createElement("button");
+    generate.className = "button";
+    generate.type = "button";
+    generate.textContent = item.uhd_state === "failed" ? "Retry 4K" : "Generate 4K";
+    if (item.uhd_error) {
+      status.hidden = false;
+      status.className = "uhd-status mission-delete-error";
+      status.textContent = item.uhd_error;
+    }
+    generate.addEventListener("click", async () => {
+      generate.disabled = remove.disabled = true;
+      try {
+        await api(`${missionUrl(item)}/4k`, {
+          method: "POST", headers: { "X-CameraQ-Action": "generate-4k" },
+        }, "Unable to start 4K generation.");
+        encoding = true;
+        await loadLibrary({ quiet: true });
+      } catch (error) {
+        generate.disabled = false;
+        remove.disabled = Boolean(item.deletion_hold);
+        notify(error.message, true);
+      }
+    });
+    product.append(generate);
+  }
+  product.hidden = !product.childElementCount;
+  actions.classList.toggle("two-products", !product.hidden && !download.hidden);
+}
+
 function render(items) {
+  missionCards.clear();
   library.replaceChildren();
   message.hidden = items.length > 0;
   message.textContent = items.length ? "" : "No captured media is available.";
@@ -336,8 +406,9 @@ function render(items) {
     const download = document.createElement("a");
     download.className = "button";
     download.textContent = isVideo ? "Download Preview" : "Download Original";
+    if (isVideo && item.video.height === 1080) download.textContent += " (1080p)";
     download.href = mediaUrl(item, "/download");
-    if (!isVideo || item.filename) actions.append(download);
+    actions.append(download);
     if (isVideo) {
       const remove = document.createElement("button");
       remove.className = "button mission-delete";
@@ -347,7 +418,19 @@ function render(items) {
       icon.setAttribute("aria-hidden", "true");
       remove.append(icon, " Delete Mission");
       remove.disabled = Boolean(item.deletion_hold);
-      remove.addEventListener("click", () => openMissionDelete(item, timestamp));
+      const product = document.createElement("div");
+      product.className = "uhd-action";
+      const status = document.createElement("p");
+      status.setAttribute("role", "status");
+      const hold = document.createElement("p");
+      hold.className = "mission-hold";
+      const specs = document.createElement("dl");
+      specs.className = "capture-metadata";
+      const view = { actions, remove, product, status, hold, specs, download, item };
+      missionCards.set(item.mission_id, view);
+      updateProducts(item, view);
+      actions.append(product);
+      remove.addEventListener("click", () => openMissionDelete(view.item, timestamp));
       actions.append(remove);
     } else {
       const remove = document.createElement("button");
@@ -393,20 +476,18 @@ function render(items) {
         detail("Effective interval (estimated)", formatExposureSeconds(item.effective_interval == null ? null : Number(item.effective_interval.toFixed(2)))),
         detail("Skipped slots", item.skipped_slots?.toLocaleString() ?? "Unavailable"),
         detail("Original resolution", resolution(item.original_resolution)),
-        detail("Video resolution", resolution(item.video)),
-        detail("Video file size", formatBytes(item.preview_bytes)),
-        detail("Codec", item.video.codec?.toUpperCase() || "Unavailable"),
+        detail("Preview resolution", resolution(item.video)),
+        detail("Preview file size", formatBytes(item.preview_bytes)),
+        detail("Preview codec", item.video.codec?.toUpperCase() || "Unavailable"),
         detail("Frame rate", item.video.fps ? `${Number(item.video.fps.toFixed(2))} fps` : "Unavailable"),
       );
-      disclosure.append(label, metadata);
+      disclosure.append(label, metadata, missionCards.get(item.mission_id).specs);
       content.append(disclosure);
     }
     content.append(actions);
-    if (isVideo && item.deletion_hold) {
-      const note = document.createElement("p");
-      note.className = "mission-hold";
-      note.textContent = item.deletion_hold;
-      content.append(note);
+    if (isVideo) {
+      const view = missionCards.get(item.mission_id);
+      content.append(view.status, view.hold);
     }
     card.append(header, thumbnailFrame, content);
     library.append(card);
@@ -423,12 +504,21 @@ async function loadLibrary({ quiet = false, force = false } = {}) {
     const data = await api("/api/library", {}, "Unable to load the Media Library.");
     if (generation !== loadGeneration) return;
     renderSummary(data.summary);
+    encoding = data.items.some(item => ["pending", "queued", "processing"].includes(item.uhd_state));
     const nextInventory = JSON.stringify(data.items);
     if (nextInventory !== inventory && (force || !quiet || (!deleteDialog.open &&
         !library.querySelector("video, details[open]") && !library.contains(document.activeElement)))) {
       render(data.items);
       inventory = nextInventory;
     } else {
+      // Refresh job controls without replacing an open player or details pane.
+      for (const item of data.items) {
+        const view = missionCards.get(item.mission_id);
+        if (view && JSON.stringify(view.item) !== JSON.stringify(item)) {
+          view.item = item;
+          updateProducts(item, view);
+        }
+      }
       message.hidden = true;
     }
   } catch (error) {
@@ -468,5 +558,8 @@ confirmDelete.addEventListener("click", async () => {
 document.getElementById("refresh-library").addEventListener("click", () => loadLibrary());
 document.addEventListener("DOMContentLoaded", () => loadLibrary());
 setInterval(() => {
-  if (!document.hidden) loadLibrary({ quiet: true });
+  if (!document.hidden && !encoding) loadLibrary({ quiet: true });
 }, 30000);
+setInterval(() => {
+  if (!document.hidden && encoding) loadLibrary({ quiet: true });
+}, 4000);

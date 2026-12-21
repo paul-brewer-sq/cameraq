@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -10,13 +11,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from cameraq.capture import uhd
+from cameraq.errors import CameraQError
 from cameraq.storage import StorageService
+from cameraq.storage.library import media_info, valid_uhd
 
 PreviewUpdateCallback = Callable[[str, dict[str, Any]], None]
 
 
 class PreviewVideoService:
-    """Serialize lightweight timelapse preview encodes in one background worker."""
+    """Serialize preview and UHD encodes in one background worker."""
 
     FRAMERATE = 30
     FILTER = (
@@ -32,16 +36,18 @@ class PreviewVideoService:
         update_callback: PreviewUpdateCallback,
         ffmpeg_locator: Callable[[str], str | None] | None = None,
         process_factory: Callable[..., Any] | None = None,
+        initially_held: bool = False,
     ) -> None:
         self._storage = storage
         self._logger = logger
         self._update_callback = update_callback
         self._ffmpeg_locator = ffmpeg_locator or shutil.which
         self._process_factory = process_factory or subprocess.Popen
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._condition = threading.Condition(threading.RLock())
         self._shutdown_event = threading.Event()
-        self._capture_holds = 0
+        self._capture_holds = int(initially_held)
+        self._uhd_frames: dict[str, int] = {}
         self._process: Any | None = None
         self._process_suspended = False
         self._queued_missions: set[str] = set()
@@ -55,6 +61,9 @@ class PreviewVideoService:
         for metadata in interrupted_missions:
             mission_id = metadata.get("mission_id")
             if isinstance(mission_id, str):
+                if metadata.get("status") == "completed" and metadata.get("uhd_state") in {"pending", "queued", "processing"}:
+                    self._queue_uhd(mission_id)
+                    continue
                 self.enqueue(
                     mission_id,
                     partial=bool(metadata.get("partial_preview")),
@@ -121,7 +130,7 @@ class PreviewVideoService:
                 output_path.name,
                 mission_id,
             )
-            self._update_callback(mission_id, metadata)
+            self._notify_preview(mission_id, metadata)
             return
 
         with self._condition:
@@ -147,8 +156,8 @@ class PreviewVideoService:
             preview_video_encoding_completed_at=None,
             preview_video_error=None,
         )
-        self._update_callback(mission_id, metadata)
-        self._queue.put(mission_id)
+        self._notify_preview(mission_id, metadata)
+        self._queue.put(("preview", mission_id))
 
     def suspend_for_capture(self) -> None:
         """Pause encoding so camera capture always has resource priority."""
@@ -221,25 +230,131 @@ class PreviewVideoService:
         if self._worker.is_alive() and self._worker is not threading.current_thread():
             self._worker.join(timeout=5)
 
+    def _notify_preview(self, mission_id: str, metadata: dict) -> None:
+        self._update_callback(mission_id, metadata)
+        if metadata.get("status") == "completed" and metadata.get("uhd_state") == "pending":
+            self._queue_uhd(mission_id)
+
+    def _queue_uhd(self, mission_id: str) -> None:
+        with self._condition:
+            if mission_id in self._uhd_frames:
+                return
+            self._storage.update_mission(mission_id, uhd_state="queued", uhd_error=None)
+            self._uhd_frames[mission_id] = 0
+            self._queue.put(("uhd", mission_id))
+
+    def request_uhd(self, mission_id: str) -> None:
+        # The capture service serializes operator requests with mission deletion.
+        with self._condition:
+            if mission_id in self._uhd_frames:
+                return
+        self._storage.uhd_sources(mission_id)
+        if self._storage.library.viewing_copy(mission_id) is None:
+            self._queue_uhd(mission_id)
+
+    def add_progress(self, catalog: dict) -> dict:
+        with self._condition:
+            for i, item in enumerate(catalog["items"]):
+                frames = self._uhd_frames.get(item["mission_id"])
+                if frames is not None:
+                    # Never mutate the cached catalog, even when capture suspends a job.
+                    catalog["items"][i] = dict(item, uhd_frames=frames, uhd_paused=bool(self._capture_holds))
+        return catalog
+
     def _work(self) -> None:
         while True:
-            mission_id = self._queue.get()
-            if mission_id is None:
+            job = self._queue.get()
+            if job is None or self._shutdown_event.is_set():
                 self._queue.task_done()
                 return
+            kind, mission_id = job
             try:
-                self._encode(mission_id)
+                if kind == "uhd":
+                    self._encode_uhd(mission_id)
+                else:
+                    self._encode(mission_id)
             except Exception as exc:
-                self._logger.exception(
-                    "Preview encoding worker failed unexpectedly for mission %s: %s",
-                    mission_id,
-                    exc,
-                )
-                self._fail_job(mission_id, f"Preview encoding failed: {exc}")
+                self._logger.exception("%s encoding failed for %s", kind, mission_id)
+                if kind == "preview":
+                    self._fail_job(mission_id, f"Preview encoding failed: {exc}")
+                elif not self._shutdown_event.is_set():
+                    try:
+                        self._storage.update_mission(mission_id, uhd_state="failed", uhd_error=str(exc))
+                    except Exception:
+                        self._logger.exception("Could not save 4K failure for %s", mission_id)
             finally:
                 with self._condition:
-                    self._queued_missions.discard(mission_id)
+                    if kind == "uhd":
+                        self._uhd_frames.pop(mission_id, None)
+                    else:
+                        self._queued_missions.discard(mission_id)
                 self._queue.task_done()
+
+    def _encode_uhd(self, mission_id: str) -> None:
+        with self._condition:
+            self._condition.wait_for(lambda: not self._capture_holds or self._shutdown_event.is_set())
+            if self._shutdown_event.is_set():
+                return
+        images, count = self._storage.uhd_sources(mission_id)
+        partial, final = uhd.output_paths(images)
+        existing = self._storage.library.viewing_copy(mission_id)
+        if existing:
+            self._storage.update_mission(mission_id, uhd_state="completed", uhd_filename=existing.name)
+            return
+        executable = self._ffmpeg_locator("ffmpeg")
+        if not executable or not self._ffmpeg_locator("ffprobe"):
+            raise CameraQError("encoder_missing", "4K requires FFmpeg and ffprobe.")
+        partial.unlink(missing_ok=True)
+        uhd.check_space(self._storage.status(), count)
+        self._storage.update_mission(
+            mission_id, uhd_state="processing", uhd_started_at=self._now_iso(),
+            uhd_completed_at=None, uhd_error=None,
+        )
+        started = time.monotonic()
+        try:
+            code, _, stderr = self._run_encoder(uhd.arguments(executable, count, partial), images, mission_id)
+            if self._shutdown_event.is_set():
+                return  # Persist processing so startup requeues the job.
+            if code:
+                raise RuntimeError(f"4K encoder exited with status {code}. {self._diagnostic(stderr)}")
+            info = media_info(partial, count=True)
+            if not valid_uhd(info, count):
+                raise RuntimeError("4K verification failed. Check the frame count and video format.")
+            partial.replace(final)
+            elapsed = round(time.monotonic() - started, 3)
+            self._storage.update_mission(
+                mission_id, uhd_state="completed", uhd_filename=final.name, uhd_video=info,
+                uhd_bytes=final.stat().st_size, uhd_completed_at=self._now_iso(), uhd_elapsed_seconds=elapsed,
+            )
+            self._logger.info("4K complete: %s, %s frames in %.3fs", mission_id, count, elapsed)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def _run_encoder(self, arguments: list[str], folder: Path, progress_id: str | None = None):
+        with self._condition:
+            self._condition.wait_for(lambda: not self._capture_holds or self._shutdown_event.is_set())
+            if self._shutdown_event.is_set():
+                return -1, "", ""
+            process = self._process_factory(
+                arguments, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self._process = process
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=2) if progress_id else process.communicate()
+                    return process.returncode, stdout, stderr
+                except subprocess.TimeoutExpired as exc:
+                    # communicate retains partial stdout between timeouts.
+                    completed = re.findall(rb"(?m)^frame=(\d+)", exc.output or b"")
+                    if completed:
+                        with self._condition:
+                            self._uhd_frames[progress_id] = int(completed[-1])
+        finally:
+            with self._condition:
+                self._process = None
+                self._process_suspended = False
+                self._condition.notify_all()
 
     def _encode(self, mission_id: str) -> None:
         output_path = self._storage.preview_video_path(mission_id)
@@ -270,40 +385,16 @@ class PreviewVideoService:
             preview_video_encoding_started_at=started_at,
             preview_video_error=None,
         )
-        self._update_callback(mission_id, metadata)
+        self._notify_preview(mission_id, metadata)
         self._logger.info(
             "Preview encoding started: mission=%s output=%s.",
             mission_id,
             output_path.name,
         )
 
-        with self._condition:
-            while self._capture_holds and not self._shutdown_event.is_set():
-                self._condition.wait(timeout=0.5)
-            if self._shutdown_event.is_set():
-                self._fail_job(
-                    mission_id,
-                    "Preview encoding was interrupted by application shutdown.",
-                )
-                return
-            process = self._process_factory(
-                arguments,
-                cwd=output_path.parent,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self._process = process
-        try:
-            stdout, stderr = process.communicate()
-        finally:
-            with self._condition:
-                self._process = None
-                self._process_suspended = False
-                self._condition.notify_all()
-
+        code, stdout, stderr = self._run_encoder(arguments, output_path.parent)
         elapsed = round(max(0.0, time.monotonic() - started_monotonic), 3)
-        if process.returncode == 0 and self._is_valid_mp4(output_path):
+        if code == 0 and self._is_valid_mp4(output_path):
             completed_at = self._now_iso()
             current = self._storage.mission(mission_id)
             partial_preview = bool(current.get("partial_preview"))
@@ -328,16 +419,16 @@ class PreviewVideoService:
                 elapsed,
                 output_path.name,
             )
-            self._update_callback(mission_id, metadata)
+            self._notify_preview(mission_id, metadata)
             return
 
         diagnostic = self._diagnostic(stderr or stdout)
         if self._shutdown_event.is_set():
             message = "Preview encoding was interrupted by application shutdown."
-        elif process.returncode == 0:
+        elif code == 0:
             message = "ffmpeg reported success but did not create a valid preview MP4."
         else:
-            message = f"ffmpeg exited with status {process.returncode}."
+            message = f"ffmpeg exited with status {code}."
         if diagnostic:
             message = f"{message} {diagnostic}"
         self._fail_job(mission_id, message, elapsed=elapsed)
@@ -368,7 +459,7 @@ class PreviewVideoService:
             output_path.name,
             mission_id,
         )
-        self._update_callback(mission_id, metadata)
+        self._notify_preview(mission_id, metadata)
 
     def _fail_job(
         self,
@@ -413,7 +504,7 @@ class PreviewVideoService:
             StorageService.PREVIEW_VIDEO_FILENAME,
             message,
         )
-        self._update_callback(mission_id, metadata)
+        self._notify_preview(mission_id, metadata)
 
     def _interrupted_jobs(self) -> list[dict[str, Any]]:
         interrupted: list[dict[str, Any]] = []
@@ -423,7 +514,7 @@ class PreviewVideoService:
                 continue
             interrupted.append(metadata)
             self._logger.warning(
-                "Preview generation will resume after application restart: mission=%s partial=%s.",
+                "Video generation will resume after application restart: mission=%s partial=%s.",
                 mission_id,
                 bool(metadata.get("partial_preview")),
             )

@@ -1297,3 +1297,14 @@ select:focus {
   .mode-selector button { font-size: .75rem; }
   .mode-selector button span { font-size: .68rem; }
 }
+
+.video-actions.two-products { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.video-actions.two-products .mission-delete { grid-column: 1 / -1; }
+.video-actions .button { font-size: .8rem; padding-inline: 8px; text-align: center; }
+.uhd-action { display: grid; align-items: stretch; }
+.uhd-action progress { width: 100%; align-self: center; accent-color: var(--accent); }
+.uhd-status { margin: 9px 0 0; font-size: .82rem; overflow-wrap: anywhere; }
+.mission-details dl:empty { display: none; }
+@media (max-width: 390px) {
+  .video-actions.two-products { grid-template-columns: 1fr; }
+}

@@ -48,7 +48,7 @@ cameraQ v0.1 provides:
 
 cameraQ does not record native-resolution video. A successful time-lapse preserves its
 original JPEG sequence and automatically creates a lightweight 1920 × 1080 H.264 review
-MP4. Production-quality 4K/native encoding remains an external-system workflow.
+MP4. Completed missions then receive a full-frame 4K viewing copy from the originals.
 
 ### 1.3 High-level system architecture
 
@@ -1115,8 +1115,8 @@ and JPEG quality, normally 4056 × 3040 at quality 100 on the reference node.
 
 Yes. After successful frame capture it uses ffmpeg to create a fixed 30 fps,
 1920 × 1080 H.264/yuv420p `preview_1080p.mp4`. The full 4:3 camera frame is scaled and
-padded, not cropped. Original JPEGs remain the production source; 4K/native encoding is
-deferred to a more powerful external system.
+padded. The Pi uses the originals again to create a 3840 × 2160 viewing copy. See the
+[Media Library guide](media-library.md) for generating 4K on older missions.
 
 ### Why are time-lapse frames missing from Media Library?
 
