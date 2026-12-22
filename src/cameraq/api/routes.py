@@ -326,17 +326,6 @@ def mission_preview(mission_id: str, download: bool = False):
                      download_name=path.name, conditional=True, max_age=0)
 
 
-@api.post("/library/missions/<mission_id>/4k")
-def generate_uhd(mission_id: str):
-    origin = request.headers.get("Origin")
-    if (request.headers.get("X-CameraQ-Action") != "generate-4k"
-            or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin")
-            or (origin is not None and origin != request.host_url.rstrip("/"))):
-        raise CameraQError("cross_origin_request", "4K generation requires a same-origin request.", 403)
-    services().capture.generate_uhd(mission_id)
-    return success({"mission_id": mission_id}, 202)
-
-
 @api.get("/library/missions/<mission_id>/4k/download")
 def download_uhd(mission_id: str):
     path = services().storage.library.viewing_copy(mission_id)

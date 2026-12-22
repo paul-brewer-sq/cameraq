@@ -43,8 +43,7 @@ def deletion_hold(mission_id: str, metadata: dict[str, Any]) -> str | None:
     if mission_id == PROTECTED_MISSION:
         return "Protected for archive transfer. Operator release is required."
     if (metadata.get("status") not in TERMINAL
-            or metadata.get("preview_video_state") in PROCESSING
-            or metadata.get("uhd_state") in PROCESSING):
+            or metadata.get("preview_video_state") in PROCESSING):
         return "Mission is active, scheduled, processing, or has no confirmed terminal state."
     return None
 
@@ -236,9 +235,6 @@ class MissionLibrary:
             "original_resolution": resolution,
             "filename": preview.name if preview else None,
             "uhd": uhd_video,
-            "uhd_state": ("completed" if uhd else
-                          "missing" if metadata.get("uhd_state") == "completed" else metadata.get("uhd_state")),
-            "uhd_error": metadata.get("uhd_error") if not uhd else None,
             "preview_bytes": preview.stat().st_size if preview else None,
             "video": video,
             "exposure_mode": mode,

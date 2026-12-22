@@ -247,17 +247,15 @@ function openMissionDelete(item, timestamp) {
 }
 
 const missionCards = new Map();
-let encoding = false;
 
 function updateProducts(item, card) {
-  const { actions, remove, hold, product, status, specs, download } = card;
+  const { actions, remove, hold, product, specs, download } = card;
   card.storageValue.textContent = formatBytes(item.total_bytes);
   remove.disabled = Boolean(item.deletion_hold);
   hold.hidden = !item.deletion_hold;
   hold.textContent = item.deletion_hold || "";
   download.hidden = !item.filename;
   download.href = mediaUrl(item, "/download");
-  status.hidden = true;
   product.replaceChildren();
   specs.replaceChildren();
   if (item.uhd) {
@@ -272,45 +270,6 @@ function updateProducts(item, card) {
       detail("4K file size", formatBytes(item.uhd.bytes)),
       detail("4K frames", item.uhd.frames.toLocaleString()),
     );
-  } else if (["pending", "queued", "processing"].includes(item.uhd_state)) {
-    const meter = document.createElement("progress");
-    meter.max = item.frame_count || 1;
-    meter.setAttribute("aria-label", "4K encoding");
-    const frames = item.uhd_frames || 0;
-    if (frames) meter.value = frames;
-    const label = item.uhd_paused ? "4K waiting for camera" :
-      item.uhd_state === "pending" ? "4K follows preview" :
-      item.uhd_state === "queued" ? "4K queued" :
-      frames >= item.frame_count ? "Verifying 4K" : "Encoding 4K";
-    status.hidden = false;
-    status.className = "uhd-status";
-    status.textContent = frames ? `${label} · ${frames.toLocaleString()} / ${item.frame_count.toLocaleString()} frames` : label;
-    product.append(meter);
-  } else if (item.status === "completed" && item.frame_count) {
-    const generate = document.createElement("button");
-    generate.className = "button";
-    generate.type = "button";
-    generate.textContent = item.uhd_state === "failed" ? "Retry 4K" : "Generate 4K";
-    if (item.uhd_error) {
-      status.hidden = false;
-      status.className = "uhd-status mission-delete-error";
-      status.textContent = item.uhd_error;
-    }
-    generate.addEventListener("click", async () => {
-      generate.disabled = remove.disabled = true;
-      try {
-        await api(`${missionUrl(item)}/4k`, {
-          method: "POST", headers: { "X-CameraQ-Action": "generate-4k" },
-        }, "Unable to start 4K generation.");
-        encoding = true;
-        await loadLibrary({ quiet: true });
-      } catch (error) {
-        generate.disabled = false;
-        remove.disabled = Boolean(item.deletion_hold);
-        notify(error.message, true);
-      }
-    });
-    product.append(generate);
   }
   product.hidden = !product.childElementCount;
   actions.classList.toggle("two-products", !product.hidden && !download.hidden);
@@ -422,13 +381,11 @@ function render(items) {
       remove.disabled = Boolean(item.deletion_hold);
       const product = document.createElement("div");
       product.className = "uhd-action";
-      const status = document.createElement("p");
-      status.setAttribute("role", "status");
       const hold = document.createElement("p");
       hold.className = "mission-hold";
       const specs = document.createElement("dl");
       specs.className = "capture-metadata";
-      const view = { actions, remove, product, status, hold, specs, download, item,
+      const view = { actions, remove, product, hold, specs, download, item,
         storageValue: storage.lastElementChild };
       missionCards.set(item.mission_id, view);
       updateProducts(item, view);
@@ -490,7 +447,7 @@ function render(items) {
     content.append(actions);
     if (isVideo) {
       const view = missionCards.get(item.mission_id);
-      content.append(view.status, view.hold);
+      content.append(view.hold);
     }
     card.append(header, thumbnailFrame, content);
     library.append(card);
@@ -507,14 +464,13 @@ async function loadLibrary({ quiet = false, force = false } = {}) {
     const data = await api("/api/library", {}, "Unable to load the Media Library.");
     if (generation !== loadGeneration) return;
     renderSummary(data.summary);
-    encoding = data.items.some(item => ["pending", "queued", "processing"].includes(item.uhd_state));
     const nextInventory = JSON.stringify(data.items);
     if (nextInventory !== inventory && (force || !quiet || (!deleteDialog.open &&
         !library.querySelector("video, details[open]") && !library.contains(document.activeElement)))) {
       render(data.items);
       inventory = nextInventory;
     } else {
-      // Refresh job controls without replacing an open player or details pane.
+      // Refresh downloads and deletion holds without replacing an open player or details pane.
       for (const item of data.items) {
         const view = missionCards.get(item.mission_id);
         if (view && JSON.stringify(view.item) !== JSON.stringify(item)) {
@@ -561,8 +517,5 @@ confirmDelete.addEventListener("click", async () => {
 document.getElementById("refresh-library").addEventListener("click", () => loadLibrary());
 document.addEventListener("DOMContentLoaded", () => loadLibrary());
 setInterval(() => {
-  if (!document.hidden && !encoding) loadLibrary({ quiet: true });
+  if (!document.hidden) loadLibrary({ quiet: true });
 }, 30000);
-setInterval(() => {
-  if (!document.hidden && encoding) loadLibrary({ quiet: true });
-}, 4000);

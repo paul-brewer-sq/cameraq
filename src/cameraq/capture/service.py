@@ -671,11 +671,7 @@ class CaptureService:
             )
 
     def library_catalog(self) -> dict:
-        return self._preview_video.add_progress(self._storage.library.catalog())
-
-    def generate_uhd(self, mission_id: str) -> None:
-        with self._lock:
-            self._preview_video.request_uhd(mission_id)
+        return self._storage.library.catalog()
 
     def delete_library_mission(self, mission_id: str) -> dict[str, Any]:
         # Capture finalization marks the preview queued under this same lock
@@ -1797,7 +1793,6 @@ class CaptureService:
                 ),
                 "preview_video_error": preview_error,
                 "preview_generation_queued": should_queue_preview,
-                "uhd_state": "pending" if should_queue_preview and capture_completed else None,
                 "preview_generation_queued_at": queued_at,
             }
             metadata = self._storage.update_active(**values)

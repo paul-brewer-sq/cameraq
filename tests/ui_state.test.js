@@ -189,7 +189,7 @@ test("draft shutter and lens cannot launch or change a saved Adaptive mission", 
   `, context);
 });
 
-test("the open mission card updates storage and releases the hold when 4K finishes", () => {
+test("mission cards only offer 4K downloads for existing verified files", () => {
   function element() {
     const node = makeElement();
     node.append = (...children) => { node.lastElementChild = children.at(-1); };
@@ -203,18 +203,22 @@ test("the open mission card updates storage and releases the hold when 4K finish
   const item = {
     mission_id: "test", media_type: "mission", status: "completed", captured_at: "2026-01-01",
     filename: "preview_1080p.mp4", frame_count: 30, video: { height: 1080 },
-    uhd_state: "processing", uhd_frames: 12, deletion_hold: "Encoding", total_bytes: 1024,
+    deletion_hold: null, total_bytes: 1024,
   };
   context.render([item]);
   const card = vm.runInContext('missionCards.get("test")', context);
   assert.equal(card.storageValue.textContent, "1.0 KB");
-  assert.equal(card.remove.disabled, true);
-  assert.equal(card.product.lastElementChild.value, 12);
+  assert.equal(card.remove.disabled, false);
+  assert.equal(card.product.lastElementChild, undefined);
+  assert.equal(card.download.hidden, false);
+  context.updateProducts({ ...item, uhd_state: "processing", uhd_frames: 12 }, card);
+  assert.equal(card.product.lastElementChild, undefined);
   context.updateProducts({
-    ...item, total_bytes: 2048, deletion_hold: null, uhd_state: "completed",
+    ...item, total_bytes: 2048,
     uhd: { width: 3840, height: 2160, frames: 30, bytes: 1024, codec: "h264", fps: 30 },
   }, card);
   assert.equal(card.product.lastElementChild.textContent, "Download 4K");
+  assert.equal(card.product.lastElementChild.href, "/api/library/missions/test/4k/download");
   assert.equal(card.storageValue.textContent, "2.0 KB");
   assert.equal(card.remove.disabled, false);
 });
@@ -301,4 +305,16 @@ test("Unchanged log cursor avoids retransmission and rendering", async () => {
   await page.pollLogs();
   assert.deepEqual(calls, ["/api/logs?limit=200", "/api/logs?limit=200&after=abc"]);
   assert.equal(page.renderCount, 1);
+});
+
+test("Control returns to Idle after the preview and retains the completed result", () => {
+  const page = pollingPage(async () => assert.fail("unexpected request"));
+  page.view.timelapse = job("completed", {preview_video_state: "completed"});
+  page.updateMission({mission_id: "test"});
+  assert.match(vm.runInContext("ui.missionBadge.innerHTML", page), /Idle/);
+  assert.equal(page.view.timelapse.state, "completed");
+  assert.equal(vm.runInContext("ui.missionActive.textContent", page), "Last mission: test");
+  page.view.timelapse.preview_video_state = "failed";
+  page.updateMission({mission_id: "test"});
+  assert.match(vm.runInContext("ui.missionBadge.className", page), /warning/);
 });

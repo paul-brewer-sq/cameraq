@@ -6,17 +6,22 @@ The Library uses the actual capture timestamps and duration where available. Eff
 
 Storage is the sum of regular-file sizes. Mission storage includes originals, generated MP4s, logs, telemetry, and metadata. Available storage comes from the filesystem. The per-mission catalog is cached in memory and invalidated by updates to mission metadata or directory timestamps, with a five-minute fallback for external file changes. Representative JPEGs use a bounded in-memory cache. Source files stay in their existing directories. The browser refreshes counts while the Library is open and keeps playback and open details in place.
 
-## Full-frame 4K viewing copies
+## Preview generation and legacy 4K downloads
 
-Completed time-lapses with saved frames, including early stops, queue a second product after preview processing. Failed partial captures remain preview-only. Historical missions are opt-in via **Generate 4K**. A valid existing UHD file in the mission or images directory is recognized independently of the preview. **Download 4K** serves the verified product as an attachment with HTTP range support.
+CameraQ creates one 1920 × 1080 H.264 review MP4 from the numbered JPEGs at
+30 fps. The preview keeps the full frame, with padding as needed. Capture takes
+priority over the preview worker, and interrupted 1080p work resumes on startup.
+When the preview finishes, Control shows **Idle** and retains the last mission
+result. The Pi has no second encoding stage.
 
-Both encodes share one worker and capture priority. Scheduling a capture or starting capture suspends the encoder. The Library shows queued or suspended work and actual FFmpeg frame progress. After an interruption, queued and processing UHD jobs restart from the originals. If a job fails, check storage, FFmpeg availability and the complete numbered sequence before choosing **Retry 4K**. The existing preview remains usable. Deletion is blocked until processing ends.
+Use CameraQ Studio on Mac-mini2 for high-resolution production from the original
+JPEG sequence. Keep the originals for that workflow.
 
-The worker reads every numbered JPEG in order at 30 fps. It scales proportionally with Lanczos and centers the entire frame on a black 3840 × 2160 canvas. A 4:3 original has side bars. No cropping, stacking or interpolation between frames is applied. The Pi uses x264 High Level 5.1, CRF 13, a 100 Mb/s maximum rate, 200 Mb buffer, yuv420p and fast start. The medium preset limits appliance CPU time relative to the earlier external slow encode. The disk check reserves the configured low-space threshold plus an allowance based on the maximum rate. FFprobe checks format, dimensions, frame rate, frame count and duration before an atomic rename to `images/viewing_4k.mp4`.
-
-- Request generation with `POST /api/library/missions/<id>/4k` and the same-origin header `X-CameraQ-Action: generate-4k`. Duplicate requests share the existing job.
-- Read `uhd_state`, `uhd_frames`, `uhd_paused`, `uhd_error` and `uhd` in `GET /api/library`.
-- Download with `GET /api/library/missions/<id>/4k/download`.
+**Download 4K** appears only for a verified existing 3840 × 2160 H.264 viewing
+copy. CameraQ checks the frame count, frame rate and duration independently of the
+1080p preview. It leaves archived metadata, including obsolete job fields, intact.
+Those fields no longer schedule work or block a completed mission. An incomplete
+file is neither served nor regenerated.
 
 ## Deleting missions
 
@@ -30,4 +35,4 @@ The server detaches the validated mission directory under the storage lock and p
 
 Use the appliance checkout on `feature/bootstrap-v0.1`. Before updating it, coordinate archive transfers, confirm the capture and encoder are idle, and record the running commit in a local checkpoint branch. Record the runtime configuration checksum and mission inventory. Fast-forward to the reviewed release commit, then restart only `cameraq.service`. Verify `/api/status`, `/api/library`, and the Library in a browser.
 
-To roll back, wait for capture and encoding to become idle. From the appliance checkout, switch to the local checkpoint branch and restart `cameraq.service`. A normal Git switch preserves compatible local changes and stops if they conflict. Keep runtime configuration, local files, and mission storage in place. Verify camera status, preview playback, and the mission inventory after rollback. The Git checkpoint covers application code. It cannot restore media already permanently deleted through the Library.
+To roll back, wait for capture and encoding to become idle. From the appliance checkout, switch to the local checkpoint branch and restart `cameraq.service`. A normal Git switch preserves compatible local changes and stops if they conflict. Keep runtime configuration, local files, and mission storage in place. Verify camera status, preview playback, and the mission inventory after rollback. Rolling back to an older encoder release may re-enable automatic 4K jobs, including legacy jobs marked as unfinished. The Git checkpoint covers application code. It cannot restore media already permanently deleted through the Library.

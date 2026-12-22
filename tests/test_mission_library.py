@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 
 from PIL import Image
 import pytest
@@ -172,113 +173,82 @@ GENERATE = {"X-CameraQ-Action": "generate-4k"}
 UHD = API + MISSION + "/4k"
 
 
-def wait_uhd(app, state):
-    import time
-    end = time.monotonic() + 30
-    while time.monotonic() < end:
-        item = app.test_client().get("/api/library").json["data"]["items"][0]
-        if item.get("uhd_state") == state:
-            return item
-        if item.get("uhd_state") == "failed":
-            pytest.fail(item.get("uhd_error"))
-        time.sleep(.1)
-    pytest.fail(str(item))
-
-
-@pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="Requires ffmpeg")
-def test_uhd_manual_retry_duplicate_guard_and_download(app, root, monkeypatch):
-    folder = mission(root, captured_frames=3, preview_video_state="completed")
-    pictures = [frame(folder, i) for i in (1, 2, 3)]
-    originals = [p.read_bytes() for p in pictures]
-    preview = folder / "images/preview_1080p.mp4"
-    preview.write_bytes(b"existing preview")
-    client = app.test_client()
-    worker = app.extensions["cameraq_services"].capture._preview_video
-    assert client.get(UHD + "/download").status_code == 404
-    assert client.post(UHD).status_code == 403
-    with monkeypatch.context() as patch:
-        patch.setattr(worker, "_ffmpeg_locator", lambda name: None)
-        assert client.post(UHD, headers=GENERATE).status_code == 202
-        assert "FFmpeg" in wait_uhd(app, "failed")["uhd_error"]
-    worker.suspend_for_capture()
-    for _ in range(2):
-        assert client.post(UHD, headers=GENERATE).status_code == 202
-    assert wait_uhd(app, "queued")["uhd_paused"]
-    assert client.delete(API + MISSION, headers=ACTION).status_code == 409
-    assert worker._queue.unfinished_tasks == 1
-    worker.resume_after_capture()
-    item = wait_uhd(app, "completed")
-    assert item["filename"] == preview.name
-    assert item["uhd"]["frames"] == 3 and item["uhd"]["width"] == 3840
-    assert item["uhd"]["height"] == 2160 and item["uhd"]["fps"] == 30
-    assert item["uhd"]["codec"] == "h264"
-    assert not item["deletion_hold"]
-    assert client.get(UHD + "/download", headers={"Range": "bytes=0-9"}).status_code == 206
-    response = client.get(UHD + "/download")
-    assert "attachment" in response.headers["Content-Disposition"]
-    assert len(response.data) == item["uhd"]["bytes"]
-    assert [p.read_bytes() for p in pictures] == originals
-    assert preview.read_bytes() == b"existing preview"
-    assert client.post(UHD, headers=GENERATE).status_code == 202
-    assert worker._queue.unfinished_tasks == 0
-
-
-def test_uhd_refuses_gaps_and_symlinks(app, root):
-    folder = mission(root, captured_frames=2)
-    first = frame(folder, 1)
-    third = frame(folder, 3)
-    client = app.test_client()
-    assert client.post(UHD, headers=GENERATE).status_code == 409
-    third.unlink()
-    first.with_name("frame_000002.jpg").symlink_to(first)
-    assert client.post(UHD, headers=GENERATE).status_code == 409
-
-
-@pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="Requires ffmpeg")
-def test_completed_capture_automatically_creates_both_videos(app, root):
-    client = app.test_client()
-    started = client.post("/api/timelapse/start", json={"interval_seconds": 0.3, "frame_count": 2})
-    assert started.status_code == 201
-    item = wait_uhd(app, "completed")
-    assert item["video"]["height"] == 1080
-    assert item["uhd"]["height"] == 2160
-    meta = json.loads((root / item["mission_id"] / "mission.json").read_text())
-    assert meta["preview_video_encoding_completed_at"] <= meta["uhd_started_at"]
-    assert meta["uhd_video"]["frames"] == item["frame_count"]
-
-
-def test_uhd_defers_while_scheduled_and_checks_space(app, root, monkeypatch):
-    from datetime import datetime, timedelta
+def test_generation_endpoint_removed_even_with_old_action_header(app, root):
     folder = mission(root, captured_frames=1)
     frame(folder, 1)
     client = app.test_client()
+    assert client.post(UHD, headers=GENERATE).status_code == 404
+    assert client.get(UHD + "/download").status_code == 404
+    assert not list(folder.rglob("*4k*"))
+    assert app.extensions["cameraq_services"].capture._preview_video._queue.empty()
+
+
+@pytest.mark.parametrize("state", ["pending", "queued", "processing", "failed"])
+def test_stale_4k_jobs_are_inert_and_archives_unchanged(app, root, state):
+    folder = mission(root, captured_frames=1, uhd_state=state, uhd_error="legacy",
+                     preview_video_state="completed")
+    frame(folder, 1)
+    (folder / "images/.viewing_4k.part").write_bytes(b"interrupted")
+    before = {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
     runtime = app.extensions["cameraq_services"]
-    scheduled = (datetime.now() + timedelta(hours=1)).isoformat()
-    assert client.post("/api/timelapse/start", json={"scheduled_start_at": scheduled}).status_code == 201
-    assert client.post(UHD, headers=GENERATE).status_code == 202
-    worker = runtime.capture._preview_video
-    assert worker._capture_holds and worker._process is None
-    monkeypatch.setattr(runtime.storage, "status", lambda: {"supported": True, "free_bytes": 0, "warning_threshold_bytes": 1})
-    client.post("/api/timelapse/stop")
-    worker._queue.join()
-    assert not worker._capture_holds
-    assert "storage" in runtime.storage.mission(MISSION)["uhd_error"]
+    assert runtime.storage.interrupted_preview_missions() == []
+    item, = app.test_client().get("/api/library").json["data"]["items"]
+    assert item["deletion_hold"] is None and item["uhd"] is None
+    assert not any(k.startswith("uhd_") for k in item)
+    assert before == {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+
+
+def test_legacy_verified_download_with_range_is_independent_of_preview(app, root, monkeypatch):
+    folder = mission(root, captured_frames=3, uhd_state="completed")
+    for i in range(1, 4):
+        frame(folder, i)
+    video = folder / "images/viewing_4k.mp4"
+    video.write_bytes(b"preserved archive product")
+    info = dict(frames=3, width=3840, height=2160, fps=30, codec="h264", duration=0.1)
+    monkeypatch.setattr("cameraq.storage.library.media_info", lambda path, count: info)
+    client = app.test_client()
+    item, = client.get("/api/library").json["data"]["items"]
+    assert item["uhd"]["width"] == 3840 and item["filename"] is None
+    assert client.get(API + MISSION + "/preview").status_code == 404
+    response = client.get(UHD + "/download", headers={"Range": "bytes=0-9"})
+    assert response.status_code == 206 and response.data == video.read_bytes()[:10]
+    response = client.get(UHD + "/download")
+    assert "attachment" in response.headers["Content-Disposition"]
+    assert response.data == video.read_bytes()
+    video.unlink()
+    video.symlink_to(folder / "mission.json")
+    assert client.get(UHD + "/download").status_code == 404
 
 
 @pytest.mark.skipif(not shutil.which("ffprobe") or not shutil.which("ffmpeg"), reason="Requires ffmpeg")
-def test_uhd_restart_replaces_interrupted_output_without_touching_originals(app, root):
-    from cameraq.capture.preview_video import PreviewVideoService
-    import logging
-    folder = mission(root, captured_frames=1, uhd_state="processing")
-    source = frame(folder, 1)
-    before = source.read_bytes()
-    partial = folder / "images/.viewing_4k.part"
-    partial.write_bytes(b"interrupted")
-    worker = PreviewVideoService(app.extensions["cameraq_services"].storage, logging.getLogger(),
-                                 update_callback=lambda *_: None)
-    try:
-        assert wait_uhd(app, "completed")["uhd"]["frames"] == 1
-        assert not partial.exists() and source.read_bytes() == before
-        assert app.test_client().get(API + MISSION + "/preview").status_code == 404
-    finally:
-        worker.shutdown()
+def test_completed_capture_encodes_only_preview_and_releases_camera(app, root, monkeypatch):
+    runtime = app.extensions["cameraq_services"]
+    worker = runtime.capture._preview_video
+    launches = []
+
+    def record_encoder(arguments, **kwargs):
+        launches.append(arguments)
+        assert arguments == worker.ffmpeg_arguments(shutil.which("ffmpeg"))
+        return subprocess.Popen(arguments, **kwargs)
+
+    monkeypatch.setattr(worker, "_process_factory", record_encoder)
+    client = app.test_client()
+    started = client.post("/api/timelapse/start", json={"interval_seconds": 0.3, "frame_count": 2})
+    assert started.status_code == 201
+    end = time.monotonic() + 15
+    while time.monotonic() < end:
+        status = client.get("/api/status").json["data"]
+        if status["timelapse"]["state"] in {"completed", "failed"} and not worker._queue.unfinished_tasks:
+            break
+        time.sleep(.05)
+    assert status["camera_state"] == "idle"
+    assert status["timelapse"]["preview_video_state"] == "completed"
+    assert len(launches) == 1 and worker._process is None and not worker._queue.unfinished_tasks
+    item, = client.get("/api/library").json["data"]["items"]
+    assert item["video"]["height"] == 1080 and item["uhd"] is None
+    folder = root / item["mission_id"]
+    metadata = json.loads((folder / "mission.json").read_text())
+    assert not any(k.startswith("uhd") for k in metadata)
+    assert [f.name for f in folder.rglob("*.mp4")] == ["preview_1080p.mp4"]
+    url = API + item["mission_id"] + "/preview"
+    assert client.get(url).data == client.get(url + "/download").data

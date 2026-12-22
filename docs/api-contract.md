@@ -484,6 +484,18 @@ Lists completed still-capture JPEGs in reverse chronological order. Each item in
 `size_bytes`. Mission IDs and filenames remain API identifiers even though the browser card does
 not display filenames.
 
+### GET `/api/library` and mission downloads
+
+The Pi generates only the automatic 1080p preview. The camera returns to
+`idle` and the completed mission retains its `completed` result. Use
+`GET /api/library/missions/<id>/preview` for playback and append `/download`
+for the attachment.
+
+The catalog field `uhd` describes a verified existing viewing copy or is null.
+`GET /api/library/missions/<id>/4k/download` supports HTTP ranges and returns
+404 when no verified file exists. The former generation POST is removed.
+Legacy job fields in archived mission metadata are ignored.
+
 ### GET `/api/media`
 
 Lists Library items in reverse chronological order. Still entries retain the fields from

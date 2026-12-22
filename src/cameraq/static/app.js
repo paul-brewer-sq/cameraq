@@ -433,11 +433,13 @@ function updatePreview(camera) {
 
 function updateMission(mission) {
   state.mission = mission;
-  ui.missionActive.textContent = mission?.mission_id
-    ? `${state.timelapse?.state === "not_started" ? "Last mission" : "Mission"}: ${mission.mission_id}`
-    : "No active mission";
   const missionState = state.timelapse?.state || "not_started";
-  const presentation = missionPresentation(missionState, state.timelapse);
+  const finished = missionState === "completed" && state.timelapse.preview_video_state === "completed";
+  const idle = missionState === "not_started" || finished;
+  ui.missionActive.textContent = mission?.mission_id
+    ? `${idle ? "Last mission" : "Mission"}: ${mission.mission_id}`
+    : "No active mission";
+  const presentation = missionPresentation(idle ? "not_started" : missionState, state.timelapse);
   miniState(ui.missionState, presentation.label, presentation.tone);
   ui.missionBadge.className = `status-badge ${presentation.tone}`;
   ui.missionBadge.innerHTML = `<span class="status-dot"></span>${presentation.label}`;

@@ -77,7 +77,7 @@
               <h3>Generating Preview</h3>
               <p>The requested stop time is authoritative. Capture interval is start-to-start: slow exposure, writing, or recovery skips missed slots instead of catching up, and never extends the stop time. Frame totals are estimates only.</p>
               <p>Manual exposure starts only when its requested exposure can finish by the stop time. Automatic exposure may start any time before the boundary because its duration is unknown. A frame validly started before the boundary is allowed to finish and be saved afterward.</p>
-              <p>After the capture window closes, cameraQ releases the camera and asynchronously creates a 1080p review MP4. Completed missions then receive a 4K viewing copy made directly from the original JPEGs. Encoding pauses for scheduled and active captures.</p>
+              <p>After the capture window closes, cameraQ releases the camera and asynchronously creates a 1080p review MP4. Preview encoding pauses for scheduled and active captures. When the preview finishes, cameraQ returns to Idle. Use CameraQ Studio on Mac-mini2 for high-resolution production from the original JPEGs.</p>
               <h3>Automatic camera recovery</h3>
               <p>If a frame capture fails or times out, cameraQ shows Recovering Camera, restarts the isolated camera pipeline, reapplies the mission settings, and retries up to three times. If recovery is exhausted, valid JPEGs remain on disk and a labeled partial preview is generated for the Library when frames are available.</p>
             </section>
@@ -95,7 +95,7 @@
 
             <section id="media" class="appliance-card help-card">
               <h2>Media and settings</h2>
-              <p>Library identifies stills, completed timelapse videos, stopped-early videos, and failed-mission Partial Videos with visible media badges. Stills retain original download and confirmed deletion; videos use a native preview player. Use Download Preview or Download 4K. Older completed missions offer Generate 4K. If encoding fails, review the error, check free space and choose Retry 4K. Individual timelapse JPEGs remain organized in mission storage.</p>
+              <p>Library identifies stills, completed timelapse videos, stopped-early videos, and failed-mission Partial Videos with visible media badges. Stills retain original download and confirmed deletion; videos use a native preview player. Use Download Preview to save the review MP4. Download 4K is available for verified existing copies only. Individual timelapse JPEGs remain organized in mission storage.</p>
               <p>Use Settings for image resolution, JPEG quality, orientation, and detailed read-only diagnostics. Configuration controls are locked while a timelapse is scheduled or running.</p>
             </section>
           </div>

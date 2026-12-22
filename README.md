@@ -9,7 +9,7 @@ CameraQ capabilities include:
 - JPEG still capture with native automatic exposure or a fixed shutter time
 - [Exposure Control V2](docs/adaptive-exposure.md) with native Auto, fixed Manual and experimental Adaptive time-lapse, saved plans and per-frame telemetry
 - Nonblocking, interruptible time-lapse capture with duration-based planning, manual exposure, scheduled local-time start, countdown, remaining time, and ETA
-- Automatic 1080p H.264 preview followed by a full-frame 4K viewing copy on the Pi
+- Automatic 1080p H.264 review video and downloads of existing verified 4K files
 - Image and orientation settings shared by preview and saved media
 - One timestamped mission per still capture or time-lapse run
 - Browser Media Library for viewing/downloading still JPEGs and playing/downloading timelapse preview MP4s See the [Media Library guide](docs/media-library.md).
@@ -236,9 +236,9 @@ When capture completes, a mission with saved frames transitions to
 the mission's `images/` directory as its working directory and creates
 `images/preview_1080p.mp4`. Source JPEGs are never modified, moved, or deleted. The
 preview is fixed at 1920 × 1080, H.264/yuv420p, with the full source frame scaled and
-padded rather than cropped. The same worker then builds a 3840 × 2160 H.264 viewing copy from the original
-JPEGs. The [Media Library](docs/media-library.md) offers separate downloads, progress
-and retry controls. Older completed missions support on-demand 4K generation.
+padded. After this preview, the appliance returns to Idle. Use CameraQ Studio
+on Mac-mini2 for high-resolution production from the original JPEGs. The
+[Media Library](docs/media-library.md) retains downloads of verified legacy 4K copies.
 
 Stopping a running time-lapse is an early successful completion when at least one frame
 has been saved. cameraQ stops scheduling new frames, allows an in-progress camera/file
