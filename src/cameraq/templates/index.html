@@ -155,14 +155,27 @@
                 <label>
                   <span>Start</span>
                   <select id="start-mode" name="start_mode">
-                    <option value="immediate">Now</option>
-                    <option value="scheduled">Scheduled</option>
+                    <option value="now">Now</option>
+                    <option value="delay">Delay</option>
+                    <option value="time_of_day">Time of Day</option>
                   </select>
                 </label>
-                <label id="scheduled-start-label" class="scheduled-start-field" hidden>
-                  <span>Raspberry Pi local date and time</span>
-                  <input id="scheduled-start-at" name="scheduled_start_at" type="datetime-local" step="1">
+                <fieldset id="delay-fields" class="compact-duration" hidden>
+                  <legend>Delay from Begin</legend>
+                  <label><span class="sr-only">Delay hours</span><input id="delay-hours" type="number" min="0" max="9999" step="1" value="0" required disabled><small>h</small></label>
+                  <label><span class="sr-only">Delay minutes</span><input id="delay-minutes" type="number" min="0" max="59" step="1" value="0" required disabled><small>m</small></label>
+                </fieldset>
+                <label id="clock-field" hidden>
+                  <span>Pi local time</span>
+                  <input id="time-of-day" type="time" step="60" required disabled>
                 </label>
+              </div>
+              <div id="start-preview" class="start-preview" hidden>
+                <span id="start-note"></span>
+                <dl class="configuration-grid" id="start-estimates">
+                  <div><dt>Start</dt><dd id="anticipated-start"></dd></div>
+                  <div><dt>Finish</dt><dd id="anticipated-finish"></dd></div>
+                </dl>
               </div>
               <div id="shutter-guide" class="shutter-guide" hidden>
                 <span id="exposure-recommendation"></span>
@@ -247,7 +260,7 @@
                 <div><dt>Elapsed capture</dt><dd id="job-elapsed">0s</dd></div>
                 <div><dt>Remaining mission time</dt><dd id="job-remaining">—</dd></div>
                 <div><dt>ETA</dt><dd id="job-eta">—</dd></div>
-                <div><dt>Authoritative stop</dt><dd id="job-stop-at">—</dd></div>
+                <div><dt>Capture finish</dt><dd id="job-stop-at">—</dd></div>
                 <div><dt>Requested duration</dt><dd id="job-requested-duration">—</dd></div>
                 <div><dt>Actual capture duration</dt><dd id="job-actual-duration">—</dd></div>
                 <div><dt>Scheduled start</dt><dd id="job-scheduled-start">—</dd></div>

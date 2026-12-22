@@ -258,12 +258,22 @@ Three bounded recovery attempts are allowed. Successful recovery returns the mis
 ends the mission as `failed`, and queues a visibly labeled partial 1080p preview when at
 least one valid frame exists.
 
-A time-lapse can begin immediately or at a future Raspberry Pi local date and time.
-Scheduled missions are written to `mission.json` before the API returns. The backend
-scheduler—not a browser timer—starts the mission, and polling restores the same state in
-every browser. The scheduled local date/time is accompanied by a once-per-second browser
-countdown calibrated from the backend clock. At zero the browser shows `Starting…` and
-refreshes status; it never triggers the capture.
+Choose one **Start** option for each mission.
+
+- **Now** begins when you press **Begin Timelapse**.
+- **Delay** counts whole hours and minutes from Begin. Set only saves the choice.
+- **Time of Day** uses the next occurrence of the chosen minute on the Raspberry Pi.
+  Check **Today** or **Tomorrow**, the timezone and the expected finish before arming.
+  A time that has already passed normally means tomorrow. During a repeated hour,
+  the next future occurrence wins. Choose another minute if the Pi skips that time
+  during a daylight-saving change.
+
+The preview estimates the capture window if armed now. Begin fixes both timestamps
+in the mission metadata. Duration measures elapsed time, excluding preview encoding.
+The Pi runs the one-time schedule autonomously. You can disconnect, return to see
+the live countdown or use **Cancel Scheduled Mission** before the first capture.
+A restart restores armed timestamps even for missions created with the old date picker.
+Review and set a new start option for any old unarmed dated configuration.
 
 The primary area is state-driven: idle shows `Begin Time Lapse`; scheduled shows `Time
 Lapse Scheduled` plus `Cancel Scheduled Mission`; running shows `Time Lapse in Progress`
@@ -329,7 +339,7 @@ Real-backend initialization failures remain visible as `camera_state=unavailable
 
 ## Operational Limits
 
-- Scheduled time-lapse state is persisted and restored after browser or application restart. If its start time passed while cameraQ was offline, it starts when the application returns.
+- Scheduled time-lapse state is persisted and restored after browser or application restart. If its start passed while cameraQ was offline, it can run only within the remaining original window.
 - The countdown uses backend clock calibration but can still be briefly affected by network latency; the backend remains authoritative and `Starting…` may appear while scheduler state catches up.
 - Mission duration accepts whole minutes in the UI. Sub-minute duration remains accepted only through legacy/internal duration or frame-count compatibility paths.
 - Rendered-duration planning remains based on the configured legacy planning rate; the automatic preview encoder always uses 30 fps.

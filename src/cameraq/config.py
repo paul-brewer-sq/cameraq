@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 from dataclasses import asdict, dataclass, replace
@@ -178,6 +179,10 @@ class TimelapseConfig:
     nighttime_target_seconds: float | None = None
     scheduled_start_at: str | None = None
     allow_skipped_slots: bool = False
+    start_mode: str = "now"
+    delay_hours: int = 0
+    delay_minutes: int = 0
+    time_of_day: str | None = None
 
     @property
     def duration_hours(self) -> int:
@@ -221,6 +226,10 @@ class TimelapseConfig:
             "lens_mm": self.lens_mm,
             "nighttime_target_seconds": self.nighttime_target_seconds,
             "scheduled_start_at": self.scheduled_start_at,
+            "start_mode": self.start_mode,
+            "delay_hours": self.delay_hours,
+            "delay_minutes": self.delay_minutes,
+            "time_of_day": self.time_of_day,
             "allow_skipped_slots": self.allow_skipped_slots,
             "interval_seconds": self.interval_seconds,
             "duration_seconds": self.duration_seconds,
@@ -295,6 +304,21 @@ class TimelapseConfig:
         scheduled = data.get("scheduled_start_at")
         if scheduled is not None and not isinstance(scheduled, str):
             raise ConfigurationError("Scheduled start must be a local date and time.")
+        start = data.get("start_mode", "absolute" if scheduled else "now")
+        if start not in ("now", "delay", "time_of_day", "absolute"):
+            raise ConfigurationError("Choose Now, Delay or Time of Day.")
+        if bool(scheduled) != (start == "absolute"):
+            raise ConfigurationError("An absolute timestamp cannot be combined with another start mode.")
+        hours = _integer(data.get("delay_hours", 0), "Delay hours", 0, 9999)
+        minutes = _integer(data.get("delay_minutes", 0), "Delay minutes", 0, 59)
+        if (hours + minutes > 0) != (start == "delay"):
+            raise ConfigurationError("Enter a positive delay only for Delay mode.")
+        clock = data.get("time_of_day")
+        if start == "time_of_day":
+            if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+                raise ConfigurationError("Enter a Raspberry Pi local time in HH:MM format.")
+        elif clock is not None:
+            raise ConfigurationError("Enter a clock time only for Time of Day.")
         if target is not None:
             target = validate_exposure_time_seconds(target)
         if mode is not None:
@@ -312,6 +336,7 @@ class TimelapseConfig:
             lens_mm=lens,
             nighttime_target_seconds=target,
             scheduled_start_at=scheduled or None,
+            start_mode=start, delay_hours=hours, delay_minutes=minutes, time_of_day=clock,
             allow_skipped_slots=_boolean(data.get("allow_skipped_slots", False), "allow_skipped_slots"),
             interval_seconds=interval_seconds,
             duration_seconds=duration_seconds,
@@ -511,7 +536,12 @@ class ConfigService:
     def propose_timelapse(self, values: Mapping[str, Any]) -> AppConfig:
         current = self.get()
         merged = current.timelapse.to_dict()
-        if "exposure_time_seconds" in values and "exposure_mode" not in values:
+        numeric_only = "exposure_time_seconds" in values and "exposure_mode" not in values
+        if numeric_only or "start_mode" in values or "scheduled_start_at" in values:
+            # Replace the entire start choice, including when a legacy client clears it.
+            for key in ("start_mode", "delay_hours", "delay_minutes", "time_of_day", "scheduled_start_at"):
+                merged.pop(key, None)
+        if numeric_only:
             # Numeric-only clients predate separate mode and schedule selection.
             merged.update(exposure_mode=None, nighttime_target_seconds=None,
                           scheduled_start_at=None, allow_skipped_slots=False)

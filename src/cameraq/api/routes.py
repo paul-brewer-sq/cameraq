@@ -8,11 +8,13 @@ from flask import Blueprint, Response, current_app, request, send_file, stream_w
 from PIL import Image
 
 from cameraq import __version__
+from cameraq.config import TimelapseConfig
 from cameraq.errors import CameraQError, StateConflictError
 from cameraq.runtime import RuntimeServices
 
 api = Blueprint("api", __name__, url_prefix="/api")
 _EMPTY = object()
+START_FIELDS = {"start_mode", "delay_hours", "delay_minutes", "time_of_day"}
 
 
 def services() -> RuntimeServices:
@@ -188,6 +190,7 @@ def update_timelapse_config():
             "lens_mm",
             "nighttime_target_seconds",
             "scheduled_start_at",
+            *START_FIELDS,
             "allow_skipped_slots",
             "interval_seconds",
             "duration_hours",
@@ -207,6 +210,15 @@ def update_timelapse_config():
     runtime.update_non_camera_config(candidate)
     runtime.logging.get_logger("config").info("Time-lapse configuration updated.")
     return success(candidate.to_dict())
+
+
+@api.post("/timelapse/plan")
+def timelapse_plan():
+    data = json_body()
+    allow_fields(data, START_FIELDS | {"duration_seconds"})
+    if not {"start_mode", "duration_seconds"} <= data.keys():
+        raise CameraQError("invalid_plan", "Select a start mode and duration.")
+    return success(services().capture.preview_window(TimelapseConfig.from_dict(data)))
 
 
 @api.post("/timelapse/start")
@@ -235,6 +247,7 @@ def timelapse_start():
             "frame_count",
             "exposure_time_seconds",
             "scheduled_start_at",
+            *START_FIELDS,
         },
     )
     status = services().capture.start_timelapse(
@@ -247,6 +260,7 @@ def timelapse_start():
         frame_count=data.get("frame_count"),
         exposure_time_seconds=data.get("exposure_time_seconds"),
         scheduled_start_at=data.get("scheduled_start_at"),
+        start_options={key: data[key] for key in START_FIELDS if key in data},
     )
     return success(status, 201)
 

@@ -155,7 +155,7 @@ Operational controls:
 - Exposure Time in seconds (`0 = Auto`), shared by still and time-lapse capture
 - Mission Duration as whole Hours and Minutes
 - Fixed lens focal-length helper: 6, 8, 12, 16, or 25 mm
-- Start immediately or at a Raspberry Pi local date/time
+- Start with Now, Delay or Time of Day on the Raspberry Pi clock
 - Start Time-lapse
 - Stop Time-lapse
 
@@ -195,12 +195,13 @@ calculated by the backend as `max(1, floor(duration seconds / interval seconds))
 Estimates update on input without saving. The configured 10 fps planning rate remains a
 legacy rendered-duration estimate; automatic preview encoding uses a fixed 30 fps.
 
-When a scheduled start is chosen, the date/time field and status copy must clearly state
-that the Raspberry Pi local clock is authoritative. The UI shows the full scheduled
-local date/time and a `HH:MM:SS` countdown updated once per second. It calibrates against
-the backend `server_time`, never goes negative, shows `Starting…` at zero, and refreshes
-mission state immediately. Browser JavaScript never starts the mission. The backend
-state and timestamp must restore after refresh and synchronize across clients.
+Start offers **Now**, **Delay** in hours and minutes and **Time of Day** to the minute.
+For scheduled choices, show anticipated Pi-local start and finish with zone and Today
+or Tomorrow (a date for later days). Set saves the choice. Verify the saved plan before
+Begin Timelapse fixes a single window. Show Cancel Scheduled Mission and a live
+`HH:MM:SS` countdown from the Pi's remaining seconds, using monotonic ticks between
+polls. Show Starting… at zero and refresh status. The Pi starts capture autonomously.
+Restore the same armed timestamps across refreshes and clients.
 
 ## 10. Storage Status pane
 

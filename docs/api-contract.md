@@ -168,6 +168,23 @@ All configuration input shall be validated by the backend.
 
 ## 6. Time-lapse
 
+### POST `/api/timelapse/plan`
+
+Send positive `duration_seconds` and a start choice. This read-only calculation returns
+`start_at`, `stop_at`, `start_label` and `finish_label` in Pi local time.
+
+| start_mode | Additional fields |
+|---|---|
+| `now` | None |
+| `delay` | `delay_hours` (0–9999), `delay_minutes` (0–59), whole numbers totaling at least one minute |
+| `time_of_day` | `time_of_day` in 24-hour `HH:MM` format |
+
+Use the same choice in `PUT /api/config/timelapse`. Set stores intent only. On Begin,
+POST the saved timelapse object as `committed` to the start endpoint. The Pi checks it
+against the current configuration and resolves a new window at acceptance. A skipped
+local minute returns HTTP 400 with `nonexistent_local_time`. A repeated minute uses
+the earliest still-future instant. Restoration uses the original absolute boundaries.
+
 ### POST `/api/timelapse/start`
 
 Suggested request:
@@ -179,7 +196,8 @@ Suggested request:
   "duration_hours": 6,
   "duration_minutes": 0,
   "exposure_time_seconds": 8,
-  "scheduled_start_at": "2026-07-21T20:30:00"
+  "start_mode": "time_of_day",
+  "time_of_day": "20:30"
 }
 ```
 
@@ -195,7 +213,7 @@ interval estimates 120 frames. The output planning frame rate defaults to 10 fps
 returned for rendered-duration estimates; the automatic review MP4 uses a separate
 fixed 30 fps encoder setting.
 
-`scheduled_start_at` is optional. An empty or omitted value begins immediately. A naive
+Older direct requests may supply `scheduled_start_at` in place of a start choice. Direct capture parameters without either choice begin immediately. A naive
 ISO local date/time is interpreted using the Raspberry Pi system timezone and must be in
 the future. An offset-aware ISO timestamp is also accepted and normalized to local time.
 Invalid past values return `scheduled_start_not_future` with HTTP 400.

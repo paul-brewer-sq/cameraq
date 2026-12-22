@@ -400,8 +400,8 @@ numeric suffix is added if two mission names would collide.
 | Estimated video duration | Legacy planning estimate at the configured rate, normally 10 fps | The automatic preview is always encoded at 30 fps |
 | Lens focal length | 6, 8, 12, 16, or 25 mm choice for an astronomy guideline | It does not configure the physical lens or constrain exposure |
 | Star-trail guideline | Approximate `500 / (5.6 × focal length)` seconds | Informational approximation, not an IMX477 guarantee |
-| Mission start | Immediate or scheduled | Scheduled time uses the Raspberry Pi clock and timezone, not the tablet's timezone |
-| Scheduled start | Future Raspberry Pi-local date and time | A past/equal time is rejected; verify the Appliance clock readout first |
+| Start | Now, Delay or Time of Day | Begin Timelapse arms one mission using the Raspberry Pi clock |
+| Scheduled start | Delay hours and minutes or Pi local clock time | Verify Today or Tomorrow, zone and finish before arming |
 | Save Capture Settings | Persists interval, duration, and exposure defaults | Saving permits Exposure Time to exceed Capture Interval for still use; Begin Time Lapse rejects that combination |
 
 cameraQ captures the first time-lapse frame immediately when a mission begins, then spaces later
@@ -580,15 +580,15 @@ captured, the mission instead shows **Canceled** with an explicit no-video condi
 ### 5.4 Scheduled time-lapse workflow
 
 1. Verify **Appliance clock**, timezone, and UTC offset.
-2. Configure and save the capture settings.
-3. Set Mission start to **Start at specified local date and time**.
-4. Enter a future time as wall-clock time on the Raspberry Pi.
-5. Select **Begin Time Lapse** and verify Scheduled, the full Scheduled start, and Starts in.
-6. Keep the Pi powered. The browser and user device may disconnect.
-7. To cancel before capture, select **Cancel Scheduled Mission**.
-
-The browser does not trigger the mission when its countdown reaches zero; the backend scheduler is
-authoritative.
+2. Choose **Delay** for elapsed hours and minutes or **Time of Day** for a local clock minute.
+   Time of Day uses the next occurrence. A repeated hour uses the first occurrence still ahead.
+   If the selected minute is skipped during a clock change, choose another time.
+3. Press **Set Capture Configuration**. This saves the choice and leaves the mission unarmed.
+4. Verify the saved settings, Today or Tomorrow, and the predicted capture finish on the Pi clock.
+5. Select **Begin Timelapse**. Delay starts now. Check the scheduled start, finish and countdown.
+6. Keep the Pi powered. The browser can disconnect and rejoin. The Pi runs the mission once.
+7. To cancel before capture, select **Cancel Scheduled Mission**. To begin immediately instead,
+   select **Now**, set and verify the change, then press **Begin Timelapse**.
 
 ### 5.5 Reviewing captured media
 
@@ -902,7 +902,7 @@ losing that mission is acceptable. Do not stop a network rollback timer merely b
 | No storage / Low space | Full filesystem, unavailable path, permissions, detached storage | Stop new capture; inspect Storage; archive files; verify path and mount; check journal |
 | Camera unavailable | Ribbon/camera/power issue, another process owns camera, permissions/backend failure | Stop competing camera apps; inspect camera journal; list cameras; power down before cable work |
 | Slow preview | Weak Wi-Fi, multiple viewers, CPU load, 90°/270° software rotation, thermal limiting | Move closer, close extra viewers, stop preview during capture, check temperature/power |
-| Time-lapse will not start | Invalid duration/interval/exposure, past scheduled time, camera/storage fault, another active job | Read inline validation, check Appliance clock, Camera, Storage, and mission state |
+| Time-lapse will not start | Invalid duration/interval/exposure, invalid start choice, camera/storage fault, another active job | Read inline validation, check Appliance clock, Camera, Storage, and mission state |
 | Power shows Historical warning | Undervoltage/throttle/temperature condition occurred since boot | Inspect power/cooling; historical state can remain after the cause clears |
 
 ### 8.2 Cannot reach cameraQ

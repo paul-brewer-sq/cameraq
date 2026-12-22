@@ -48,6 +48,7 @@ function makeElement() {
 function exerciseTimelapseStates(jobs, omittedUiNames = []) {
   const consoleErrors = [];
   const context = vm.createContext({
+    performance,
     __jobs: jobs,
     __makeElement: makeElement,
     __omittedUiNames: omittedUiNames,
@@ -317,4 +318,30 @@ test("Control returns to Idle after the preview and retains the completed result
   page.view.timelapse.preview_video_state = "failed";
   page.updateMission({mission_id: "test"});
   assert.match(vm.runInContext("ui.missionBadge.className", page), /warning/);
+});
+
+test("scheduled reconnect uses Pi labels and remaining seconds independently of browser time", () => {
+  const page = pollingPage(async () => { throw Error("no requests expected"); });
+  page.assert = assert;
+  page.job = job("scheduled", {
+    scheduled_start_at: "2026-12-23T00:05:00-05:00",
+    start_label: "Tomorrow · 00:05:00 EST",
+    finish_label: "Tomorrow · 01:05:00 EST",
+    starts_in_seconds: 90,
+  });
+  let ms = 100;
+  page.performance = {now: () => ms};
+  vm.runInContext(`
+    updateTimelapse(job);
+    assert.equal(ui.jobStartsIn.textContent, "00:01:30");
+    assert.equal(ui.jobScheduledStart.textContent, job.start_label);
+    assert.equal(ui.jobStopAt.textContent, job.finish_label);
+    assert.equal(ui.timelapseStop.hidden, false);
+    assert.equal(ui.timelapseStop.textContent, "Cancel Scheduled Mission");
+  `, page);
+  ms += 3000;
+  vm.runInContext(`
+    updateScheduledCountdown();
+    assert.equal(ui.jobStartsIn.textContent, "00:01:27");
+  `, page);
 });

@@ -67,8 +67,7 @@ def wait_for_state(capture: CaptureService, selected: str, timeout: float = 3) -
 
 
 def test_mission_event_time_uses_friendly_local_format() -> None:
-    local_zone = datetime.now().astimezone().tzinfo
-    value = datetime(2026, 7, 20, 20, 30, 0, tzinfo=local_zone)
+    value = datetime(2026, 7, 20, 20, 30, 0).astimezone()
 
     formatted = CaptureService._format_local_event_time(value)
 
@@ -601,7 +600,7 @@ def test_scheduled_mission_can_be_cancelled_and_blocks_duplicate_start(
 def test_scheduled_mission_survives_capture_service_restart(
     config_service, recording_logger
 ) -> None:
-    camera, _storage, capture = make_capture_services(config_service, recording_logger)
+    camera, storage, capture = make_capture_services(config_service, recording_logger)
     future = datetime.now().astimezone() + timedelta(minutes=10)
     first = capture.start_timelapse(
         mission_name="restart-safe",
@@ -609,6 +608,12 @@ def test_scheduled_mission_survives_capture_service_restart(
         frame_count=2,
         scheduled_start_at=future.isoformat(),
     )
+    # Simulate the previous on-disk schema. Only the mission knows the armed instant.
+    legacy = storage.active()["capture_settings"]
+    for key in ("start_mode", "delay_hours", "delay_minutes", "time_of_day"):
+        legacy.pop(key)
+    legacy["scheduled_start_at"] = None
+    storage.update_active(capture_settings=legacy)
     capture.shutdown()
     camera.shutdown()
 
@@ -620,6 +625,8 @@ def test_scheduled_mission_survives_capture_service_restart(
     assert restored["state"] == "scheduled"
     assert restored["mission_id"] == first["mission_id"]
     assert restored_storage.active()["status"] == "scheduled"
+    for key in ("scheduled_start_at", "stop_at"):
+        assert restored[key] == first[key] == restored_storage.active()[key]
     restored_capture.stop_timelapse()
     restored_capture.shutdown()
     restored_camera.shutdown()
@@ -920,3 +927,39 @@ def test_immediate_and_scheduled_mission_metadata_include_sprint_fields(
     capture.stop_timelapse()
     capture.shutdown()
     camera.shutdown()
+
+
+@pytest.mark.parametrize("choice", [
+    {"start_mode": "delay", "delay_minutes": 1},
+    {"start_mode": "time_of_day", "time_of_day": "00:00"},
+])
+def test_autonomous_start_after_restart_keeps_armed_window(
+    config_service, recording_logger, choice
+):
+    clock = FakeClock(datetime(2026, 12, 22, 23, 59).astimezone())
+    options = dict(now_provider=clock, scheduler_poll_seconds=0.01)
+    camera, storage, capture = make_capture_services(config_service, recording_logger, **options)
+    job = capture.start_timelapse(
+        mission_name="overnight", interval_seconds=3, duration_seconds=12, start_options=choice
+    )
+    capture.shutdown()
+    camera.shutdown()
+    clock.advance(seconds=40)
+    camera, storage, capture = make_capture_services(config_service, recording_logger, **options)
+    try:
+        restored = capture.status()
+        assert restored["starts_in_seconds"] == 20
+        assert restored["scheduled_start_at"] == job["scheduled_start_at"]
+        assert restored["stop_at"] == job["stop_at"]
+        clock.advance(seconds=20)
+        # No browser, request or manual scheduler wake at the boundary.
+        deadline = time.monotonic() + 3
+        while not storage.active()["captured_frames"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert storage.active()["captured_frames"] >= 1
+        assert storage.active()["stop_at"] == job["stop_at"]
+        capture.stop_timelapse()
+        wait_for_terminal(capture)
+    finally:
+        capture.shutdown()
+        camera.shutdown()

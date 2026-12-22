@@ -11,6 +11,7 @@ from typing import Any, Callable
 from cameraq.camera.service import CameraService
 from cameraq.capture.adaptive_exposure import AdaptiveExposure, MIN_INTERVAL_SECONDS, scene_statistics
 from cameraq.capture.preview_video import PreviewVideoService
+from cameraq.capture.scheduling import capture_window, local_label
 from cameraq.config import (
     ConfigService,
     TimelapseConfig,
@@ -280,32 +281,6 @@ class CaptureService:
             )
         ):
             raise _MissionDurationReached()
-
-    def _parse_scheduled_start(self, value: Any, *, require_future: bool) -> datetime | None:
-        if value is None or value == "":
-            return None
-        if not isinstance(value, str):
-            raise CameraQError(
-                "invalid_scheduled_start",
-                "Scheduled start must be a local date and time.",
-                400,
-            )
-        try:
-            scheduled = datetime.fromisoformat(value.strip())
-            scheduled = scheduled.astimezone()
-        except (TypeError, ValueError) as exc:
-            raise CameraQError(
-                "invalid_scheduled_start",
-                "Scheduled start must be a valid local date and time.",
-                400,
-            ) from exc
-        if require_future and scheduled <= self._now():
-            raise CameraQError(
-                "scheduled_start_not_future",
-                "Scheduled start must be in the future according to the Raspberry Pi local clock.",
-                400,
-            )
-        return scheduled
 
     @staticmethod
     def _format_local_event_time(value: datetime) -> str:
@@ -738,6 +713,7 @@ class CaptureService:
                 exposure_time_seconds=selected_exposure,
                 exposure_mode="manual" if selected_exposure else "auto",
                 nighttime_target_seconds=None, scheduled_start_at=None, allow_skipped_slots=False,
+                start_mode="now", delay_hours=0, delay_minutes=0, time_of_day=None,
             )
             mission = self._create_mission(
                 mission_name if mission_name is not None else "still-capture",
@@ -1151,8 +1127,19 @@ class CaptureService:
         details.append(detail)
         self._storage.update_active(recovery_attempt_details=details[-100:])
 
+    def preview_window(self, settings: TimelapseConfig) -> dict[str, str]:
+        now = self._now()
+        start, finish = capture_window(settings, now)
+        return {
+            "start_at": self._timing_iso(start), "stop_at": self._timing_iso(finish),
+            "start_label": local_label(start, now), "finish_label": local_label(finish, now),
+        }
+
     def validate_plan(self, settings: TimelapseConfig) -> None:
-        self._parse_scheduled_start(settings.scheduled_start_at, require_future=True)
+        capture_window(settings, self._now())
+        self._validate_exposure_plan(settings)
+
+    def _validate_exposure_plan(self, settings: TimelapseConfig) -> None:
         shutter = settings.nighttime_target_seconds or settings.exposure_time_seconds
         validate_timelapse_timing(settings.interval_seconds, shutter)
         limits = self._camera.status().get("exposure_limits_seconds")
@@ -1175,6 +1162,7 @@ class CaptureService:
         frame_count: Any = None,
         exposure_time_seconds: Any = None,
         scheduled_start_at: Any = None,
+        start_options: dict[str, Any] | None = None,
         adaptive_exposure: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
@@ -1190,10 +1178,11 @@ class CaptureService:
             if committed is not None:
                 if not defaults.exposure_mode or committed != defaults.to_dict():
                     raise StateConflictError("configuration_changed", "Configuration changed. Reload and verify before starting.")
-                self.validate_plan(defaults)
+                self._validate_exposure_plan(defaults)
                 adaptive_exposure = defaults.exposure_mode == "adaptive"
-                scheduled_start_at = defaults.scheduled_start_at
             settings_values: dict[str, Any] = {
+                **(start_options or {}),
+                "scheduled_start_at": scheduled_start_at,
                 "interval_seconds": defaults.interval_seconds
                 if interval_seconds is None
                 else interval_seconds,
@@ -1232,7 +1221,8 @@ class CaptureService:
                     self._adaptive_controller(settings)
                 except ValueError as exc:
                     raise CameraQError("invalid_exposure_mode", str(exc), 400) from exc
-            scheduled = self._parse_scheduled_start(scheduled_start_at, require_future=True)
+            start, stop_at = capture_window(settings, self._now())
+            scheduled = start if settings.start_mode != "now" else None
             mission = self._create_mission(
                 mission_name if mission_name is not None else "timelapse",
                 mission_type="timelapse",
@@ -1244,16 +1234,11 @@ class CaptureService:
             self._stop_event.clear()
             self._schedule_wake.clear()
             self._ended_monotonic = None
-            actual_start = None if scheduled is not None else self._now()
-            stop_at = (
-                scheduled + timedelta(seconds=settings.duration_seconds)
-                if scheduled is not None
-                else actual_start + timedelta(seconds=settings.duration_seconds)
-            )
+            actual_start = None if scheduled else start
             status_mission = dict(mission)
             status_mission.update(
                 scheduled_start_at=(
-                    scheduled.isoformat(timespec="seconds") if scheduled else None
+                    scheduled.isoformat() if scheduled else None
                 ),
                 actual_start_at=(
                     self._timing_iso(actual_start)
@@ -1347,7 +1332,7 @@ class CaptureService:
     ) -> None:
         while not self._shutdown_event.is_set():
             with self._lock:
-                if self._status["state"] != "scheduled":
+                if self._status["state"] != "scheduled" or self._thread is not threading.current_thread():
                     return
             remaining = (scheduled - self._now()).total_seconds()
             if remaining <= 0:
@@ -1356,7 +1341,8 @@ class CaptureService:
             self._schedule_wake.clear()
 
         with self._lock:
-            if self._shutdown_event.is_set() or self._status["state"] != "scheduled":
+            if (self._shutdown_event.is_set() or self._status["state"] != "scheduled"
+                    or self._thread is not threading.current_thread()):
                 return
             stop_at = self._parse_persisted_timestamp(
                 self._status.get("stop_at"), "stop_at", allow_legacy_naive=False
@@ -2144,6 +2130,7 @@ class CaptureService:
                 remaining = max(0.0, (stop_at - now).total_seconds())
                 result["remaining_seconds"] = round(remaining, 1)
                 result["estimated_completion_at"] = result.get("stop_at")
+                result["finish_label"] = local_label(stop_at, now)
             elif result["state"] == "stopping":
                 result["remaining_seconds"] = 0.0
                 result["estimated_completion_at"] = None
@@ -2188,6 +2175,10 @@ class CaptureService:
                 )
                 result["starts_in_seconds"] = round(
                     max(0.0, (scheduled - now).total_seconds()), 1
+                )
+                result["start_label"] = local_label(scheduled, now)
+                result["finish_label"] = local_label(
+                    self._parse_persisted_timestamp(result["stop_at"], "stop_at"), now
                 )
                 scheduled_offset = scheduled.strftime("%z")
                 result["scheduled_timezone"] = scheduled.tzname() or "Local time"

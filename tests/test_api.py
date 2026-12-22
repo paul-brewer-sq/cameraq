@@ -471,7 +471,11 @@ def test_ui_uses_authoritative_time_progress_and_completion_fields(client) -> No
     ):
         assert f'id="{field_id}"' in html
     assert "Number(job.progress_percent || 0)" in javascript
-    assert "formatTimestamp(job.estimated_completion_at)" in javascript
+    assert "job.estimated_completion_at ? ui.jobStopAt.textContent" in javascript
+    assert 'type="datetime-local"' not in html
+    assert 'type="date"' not in html
+    for mode in ("now", "delay", "time_of_day"):
+        assert f'value="{mode}"' in html
     assert "completionReasonLabel(job.completion_reason)" in javascript
     assert "job.frames_captured / job.total_frames" not in javascript
 
@@ -1055,3 +1059,63 @@ def test_status_available_while_camera_operation_is_busy(app):
     with ThreadPoolExecutor(max_workers=1) as pool, camera._operation_lock:
         result = pool.submit(lambda: app.test_client().get("/api/status")).result(timeout=2)
         assert assert_success(result)["camera"]["available"]
+
+
+@pytest.mark.parametrize("choice,wait", [
+    ({"start_mode": "now"}, 0),
+    ({"start_mode": "delay", "delay_hours": 1, "delay_minutes": 5}, 3900),
+    ({"start_mode": "time_of_day", "time_of_day": "00:01"}, 89.75),
+])
+def test_arming_uses_pi_clock_and_reconnect_keeps_deadline(app, client, monkeypatch, choice, wait):
+    runtime = app.extensions["cameraq_services"]
+    now = datetime(2026, 12, 22, 23, 58, 30, 250000).astimezone()
+    monkeypatch.setattr(runtime.capture, "_now_provider", lambda: now)
+    estimate = assert_success(client.post("/api/timelapse/plan", json={**choice, "duration_seconds": 120}))
+    assert estimate["start_label"].startswith("Tomorrow" if wait else "Today")
+    assert estimate["finish_label"].startswith("Tomorrow")
+    saved = assert_success(client.put("/api/config/timelapse", json=v2_plan("auto", **choice)))["timelapse"]
+    assert saved["scheduled_start_at"] is None
+    assert saved["start_mode"] == choice["start_mode"]
+    assert runtime.storage.active() is None
+    now += timedelta(minutes=1)
+    job = assert_success(client.post("/api/timelapse/start", json={"committed": saved}), 201)
+    start = now + timedelta(seconds=wait)
+    assert datetime.fromisoformat(job["stop_at"]) == start + timedelta(seconds=120)
+    if wait:
+        assert job["state"] == "scheduled"
+        assert datetime.fromisoformat(job["scheduled_start_at"]) == start
+        assert job["start_label"].startswith("Tomorrow")
+        assert job["finish_label"].startswith("Tomorrow")
+        now += timedelta(seconds=40)
+        other = app.test_client()
+        restored = assert_success(other.get("/api/status"))["timelapse"]
+        assert restored["start_label"].startswith("Today")
+        for key in ("mission_id", "scheduled_start_at", "stop_at"):
+            assert restored[key] == job[key]
+        assert restored["starts_in_seconds"] == pytest.approx(wait - 40, abs=0.1)
+        assert assert_success(other.post("/api/timelapse/stop"))["state"] == "cancelled"
+    else:
+        assert job["state"] == "running"
+        assert datetime.fromisoformat(job["actual_start_at"]) == now
+        client.post("/api/timelapse/stop")
+
+
+@pytest.mark.parametrize("choice", [
+    {"start_mode": "daily"}, {"start_mode": "delay"},
+    {"start_mode": "delay", "delay_minutes": 60},
+    {"start_mode": "delay", "delay_hours": -1},
+    {"start_mode": "delay", "delay_hours": 1.5},
+    {"start_mode": "delay", "delay_minutes": True},
+    {"start_mode": "time_of_day", "time_of_day": "24:00"},
+    {"start_mode": "time_of_day", "time_of_day": "12:60"},
+    {"start_mode": "time_of_day", "time_of_day": "09:10:00"},
+    {"start_mode": "time_of_day", "time_of_day": None},
+    {"start_mode": "now", "time_of_day": "12:00"},
+    {"start_mode": "now", "scheduled_start_at": "2028-01-01T10:00"},
+])
+def test_invalid_start_never_saves_or_arms(client, choice):
+    original = assert_success(client.get("/api/config"))
+    assert client.put("/api/config/timelapse", json=v2_plan("auto", **choice)).status_code == 400
+    assert client.post("/api/timelapse/start", json=choice).status_code == 400
+    assert assert_success(client.get("/api/config")) == original
+    assert assert_success(client.get("/api/timelapse/status"))["state"] == "not_started"

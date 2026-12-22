@@ -25,7 +25,7 @@ const state = {
   system: null,
   previewUrlActive: false,
   notificationTimer: null,
-  serverClockOffsetMs: 0,
+  countdownEndMs: 0,
   countdownRefreshRequested: false,
   previewOverlayObserver: null,
 };
@@ -100,7 +100,7 @@ async function api(path, options = {}) {
   }
   // Bound background reads, including response bodies. A capture command can
   // legitimately take much longer and must never be retried by the browser.
-  const controller = !init.method ? new AbortController() : null;
+  const controller = !init.method || path === "/api/timelapse/plan" ? new AbortController() : null;
   if (controller) init.signal = controller.signal;
   const timer = controller && setTimeout(() => controller.abort(), 4000);
   let response, payload;
@@ -448,7 +448,9 @@ function updateMission(mission) {
 
 function updateTimelapse(job) {
   if (!job) return;
+  const wasArmed = state.timelapse?.state === "scheduled";
   state.timelapse = job;
+  if (state.config && wasArmed !== (job.state === "scheduled")) refreshWindow();
   const presentation = missionPresentation(job.state, job);
   miniState(ui.jobState, job.state === "not_started" ? "Idle" : presentation.label, presentation.tone);
   panelTone(ui.capturePanel, presentation.tone);
@@ -511,9 +513,9 @@ function updateCaptureDetails(job) {
     ? formatDuration(job.elapsed_seconds)
     : "—";
   const scheduledZone = job.scheduled_timezone || job.local_timezone;
-  ui.jobScheduledStart.textContent = formatApplianceDateTime(job.scheduled_start_at, scheduledZone);
+  ui.jobScheduledStart.textContent = job.start_label || formatApplianceDateTime(job.scheduled_start_at, scheduledZone);
   ui.jobActualStart.textContent = formatApplianceDateTime(job.actual_start_at || job.started_at, job.local_timezone);
-  ui.jobStopAt.textContent = formatApplianceDateTime(job.stop_at, job.local_timezone);
+  ui.jobStopAt.textContent = job.finish_label || formatApplianceDateTime(job.stop_at, job.local_timezone);
   ui.jobCompletedAt.textContent = formatApplianceDateTime(job.actual_completed_at, job.local_timezone);
   ui.jobRequestedDuration.textContent = formatMissionDuration(Number(job.requested_duration_seconds));
   ui.jobActualDuration.textContent = job.actual_duration_seconds === null || job.actual_duration_seconds === undefined
@@ -524,13 +526,16 @@ function updateCaptureDetails(job) {
   const offset = job.local_utc_offset ? `, UTC${job.local_utc_offset}` : "";
   ui.jobLocalClock.textContent = `${job.local_timezone || "Local time"}${offset} (Raspberry Pi)`;
   ui.jobRemaining.textContent = formatRemaining(job.remaining_seconds);
-  ui.jobEta.textContent = formatTimestamp(job.estimated_completion_at);
+  ui.jobEta.textContent = job.estimated_completion_at ? ui.jobStopAt.textContent : "—";
   ui.jobLastFrame.textContent = formatTimestamp(job.last_frame_at);
   ui.jobDestination.textContent = job.destination || "—";
   const percent = Math.max(0, Math.min(100, Number(job.progress_percent || 0)));
   ui.jobProgressBar.style.width = `${percent}%`;
-  const serverTime = Date.parse(job.server_time || job.local_time);
-  if (Number.isFinite(serverTime)) state.serverClockOffsetMs = serverTime - Date.now();
+  if (job.state === "scheduled") {
+    const remaining = job.starts_in_seconds != null ? job.starts_in_seconds * 1000
+      : Date.parse(job.scheduled_start_at) - Date.parse(job.server_time || job.local_time);
+    state.countdownEndMs = performance.now() + remaining;
+  }
   if (job.state !== "scheduled") state.countdownRefreshRequested = false;
   if (job.state === "scheduled") updateScheduledCountdown();
   else ui.jobStartsIn.textContent = "—";
@@ -544,11 +549,11 @@ function updateScheduledCountdown() {
     return;
   }
   const scheduled = Date.parse(job.scheduled_start_at);
-  if (!Number.isFinite(scheduled)) {
+  if (!Number.isFinite(scheduled) || !Number.isFinite(state.countdownEndMs)) {
     ui.jobStartsIn.textContent = "—";
     return;
   }
-  const remaining = (scheduled - (Date.now() + state.serverClockOffsetMs)) / 1000;
+  const remaining = (state.countdownEndMs - performance.now()) / 1000;
   if (remaining <= 0) {
     ui.jobStartsIn.textContent = "Starting…";
     if (!state.countdownRefreshRequested) {
@@ -764,8 +769,11 @@ function populateConfig(config) {
   ui.durationMinutes.value = saved.duration_minutes;
   ui.focalLength.value = saved.lens_mm || "";
   ui.exposureTimeSeconds.value = saved.nighttime_target_seconds || saved.exposure_time_seconds || "";
-  ui.startMode.value = saved.scheduled_start_at ? "scheduled" : "immediate";
-  ui.scheduledStartAt.value = saved.scheduled_start_at || "";
+  // Legacy saved dates must be reviewed, never silently converted to Now.
+  ui.startMode.value = saved.scheduled_start_at ? "" : saved.start_mode || "now";
+  ui.delayHours.value = saved.delay_hours || 0;
+  ui.delayMinutes.value = saved.delay_minutes || 0;
+  ui.timeOfDay.value = saved.time_of_day || "";
   ui.allowSkips.checked = saved.allow_skipped_slots;
   commitStatus(saved.exposure_mode ? "Configuration set" : "Review legacy settings and set a mode",
     saved.exposure_mode ? "good" : "warning");
@@ -783,7 +791,10 @@ function updateExposureInput() {
   ui.fixedExposureLabel.hidden = ui.shutterGuide.hidden = !shutter;
   ui.shutterLabel.textContent = state.mode === "manual" ? "Fixed exposure" : "Nighttime target";
   ui.exposureTimeSeconds.disabled = !shutter || state.pending.has("settings");
-  ui.scheduledStartLabel.hidden = ui.startMode.value !== "scheduled";
+  ui.delayFields.hidden = ui.startMode.value !== "delay";
+  ui.clockField.hidden = ui.startMode.value !== "time_of_day";
+  ui.delayHours.disabled = ui.delayMinutes.disabled = ui.delayFields.hidden || ui.startMode.disabled;
+  ui.timeOfDay.disabled = ui.clockField.hidden || ui.startMode.disabled;
   const lens = Number(ui.focalLength.value);
   ui.exposureRecommendation.textContent = lens
     ? `Star-trail guideline · ${(500 / (5.6 * lens)).toFixed(1)} s`
@@ -854,7 +865,15 @@ function renderConfiguration() {
     }
     row("Capture interval", `${plan.interval_seconds} s`);
     row("Duration", formatMissionDuration(plan.duration_seconds ?? plan.requested_duration_seconds));
-    row("Start", plan.scheduled_start_at?.replace("T", " ") || "Now");
+    const start = plan.start_mode === "delay" ? "Delay · " + plan.delay_hours + "h " + plan.delay_minutes + "m"
+      : plan.start_mode === "time_of_day" ? plan.time_of_day + " · Pi local time"
+      : plan.scheduled_start_at?.replace("T", " ") || "Now";
+    row("Start", plan.start_label || start);
+    if (plan.finish_label) row("Finish", plan.finish_label);
+    if (!live && !state.dirty && windowEstimate && !active) {
+      row("If armed now", windowEstimate.start_label);
+      row("Finish", windowEstimate.finish_label);
+    }
     row("Capture", `${image.width} × ${image.height} · ${image.format.toUpperCase()}`);
     container.replaceChildren(title, list);
   }
@@ -862,7 +881,69 @@ function renderConfiguration() {
   panel(ui.savedConfiguration, saved, false);
 }
 
+function startChoice() {
+  const start_mode = ui.startMode.value;
+  if (start_mode === "delay") {
+    return {start_mode, delay_hours: ui.delayHours.valueAsNumber, delay_minutes: ui.delayMinutes.valueAsNumber};
+  }
+  if (start_mode === "time_of_day") return {start_mode, time_of_day: ui.timeOfDay.value};
+  return {start_mode};
+}
+
+function startError(choice) {
+  if (choice.start_mode === "delay") {
+    const {delay_hours: h, delay_minutes: m} = choice;
+    if (!Number.isInteger(h) || h < 0 || h > 9999 || !Number.isInteger(m) || m < 0 || m > 59 || !(h + m)) {
+      return "Enter a delay of at least one minute using whole hours and minutes (0–59).";
+    }
+  } else if (choice.start_mode === "time_of_day") {
+    if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(choice.time_of_day)) return "Choose a Raspberry Pi local time.";
+  } else if (choice.start_mode !== "now") {
+    return "Review the previous dated start. Choose a start option and press Set before arming.";
+  }
+  return "";
+}
+
+let windowEstimate = null;
+let estimateTimer;
+let estimateRevision = 0;
+function refreshWindow(periodic = false) {
+  const choice = startChoice();
+  const revision = ++estimateRevision;
+  if (estimateTimer) clearTimeout(estimateTimer);
+  if (!periodic) windowEstimate = null;
+  ui.startPreview.hidden = choice.start_mode === "now" ||
+    (state.timelapse?.state === "scheduled" && !state.dirty);
+  if (ui.startPreview.hidden) return;
+  const duration = timelapseValues().duration;
+  const error = startError(choice) || (!Number.isSafeInteger(duration) || duration <= 0
+    ? "Enter a valid duration." : "");
+  function show(message, estimate = null, failed = false) {
+    if (revision !== estimateRevision) return;
+    windowEstimate = estimate;
+    ui.startNote.textContent = message;
+    ui.startPreview.dataset.error = String(failed);
+    ui.startEstimates.hidden = !estimate;
+    ui.anticipatedStart.textContent = estimate?.start_label || "";
+    ui.anticipatedFinish.textContent = estimate?.finish_label || "";
+    updateControls();
+  }
+  if (error) return show(error, null, true);
+  if (!windowEstimate) show("Checking Raspberry Pi local time…");
+  estimateTimer = setTimeout(async () => {
+    try {
+      const estimate = await api("/api/timelapse/plan", {
+        method: "POST", body: {...choice, duration_seconds: duration},
+      });
+      show("One mission · Pi local time if armed now. Begin Timelapse sets the final times.", estimate);
+    } catch (error) {
+      show(error.message, null, true);
+    }
+  }, periodic ? 0 : 200);
+}
+
 function updateMissionEstimates() {
+  refreshWindow();
   const values = timelapseValues();
   const validDuration = Number.isInteger(values.hours) && values.hours >= 0
     && Number.isInteger(values.minutes) && values.minutes >= 0 && values.minutes <= 59
@@ -921,15 +1002,15 @@ function validateCaptureSettings() {
     message = "Timelapse Capture Interval must be greater than or equal to Exposure Time.";
   } else if (!ui.cadenceWarning.hidden && !ui.allowSkips.checked) {
     message = "Increase the interval or accept possible skipped slots.";
-  } else if (ui.startMode.value === "scheduled" && !ui.scheduledStartAt.value) {
-    message = "Choose a future local date and time for the scheduled start.";
   }
+  message ||= startError(startChoice());
   if (message) commitStatus("Invalid configuration · unsaved", "danger");
   return showCaptureSettingsValidation(message);
 }
 
 function validateTimelapseStart() {
-  return !state.dirty && Boolean(state.config?.timelapse.exposure_mode) && !state.pending.has("settings");
+  const verified = ui.startMode.value === "now" || Boolean(windowEstimate);
+  return verified && !state.dirty && Boolean(state.config?.timelapse.exposure_mode) && !state.pending.has("settings");
 }
 
 function editSettings() {
@@ -1026,6 +1107,8 @@ async function pollSlow() {
       api("/api/config").then(config => {
         if (!state.dirty && !state.pending.has("settings") && JSON.stringify(config) !== JSON.stringify(state.config)) {
           runUiUpdate("populateConfig", () => populateConfig(config));
+        } else if (state.config && !state.pending.has("settings")) {
+          refreshWindow(true);
         }
       }).catch(error => console.warn("Config poll failed", error.message)),
     ]);
@@ -1130,7 +1213,7 @@ function bindEvents() {
     const request = () => api("/api/timelapse/start", {
       method: "POST", body: { committed: state.config.timelapse },
     });
-    const message = ui.startMode.value === "scheduled" ? "Time-lapse scheduled" : "Time-lapse started";
+    const message = ui.startMode.value !== "now" ? "Time-lapse scheduled" : "Time-lapse started";
     action("timelapse", request, message)
       .then((job) => {
         if (job) runUiUpdate("updateTimelapse", () => updateTimelapse(job));
@@ -1161,7 +1244,7 @@ function bindEvents() {
       duration_minutes: values.minutes,
       exposure_time_seconds: state.mode === "manual" ? values.exposure : 0,
       nighttime_target_seconds: state.mode === "adaptive" ? values.exposure : null,
-      scheduled_start_at: ui.startMode.value === "scheduled" ? ui.scheduledStartAt.value : null,
+      ...startChoice(),
       allow_skipped_slots: !ui.cadenceWarning.hidden && ui.allowSkips.checked,
     };
     commitStatus("Saving…", "warning");
