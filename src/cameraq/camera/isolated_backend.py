@@ -73,12 +73,15 @@ def _load_backend(factory_path: str, factory_kwargs: dict[str, Any]) -> Any:
 def _camera_worker_main(
     connection: Connection,
     preview_queue: Any,
+    progress: Any,
     factory_path: str,
     factory_kwargs: dict[str, Any],
 ) -> None:
     """Own Picamera2 for this process lifetime and execute serialized commands."""
 
     backend = _load_backend(factory_path, factory_kwargs)
+    if hasattr(backend, "capture_progress"):
+        backend.capture_progress = progress
     preview_output = _WorkerPreviewOutput(preview_queue)
     try:
         while True:
@@ -143,6 +146,7 @@ class IsolatedCameraBackend:
         self._generation = 0
         self._request_sequence = 0
         self._active_request: str | None = None
+        self._progress = None
         self._restart_timeout_seconds = 20.0
         self._termination_grace_seconds = 1.0
 
@@ -301,11 +305,15 @@ class IsolatedCameraBackend:
                 raise RuntimeError("Camera worker is already running.")
             parent_connection, child_connection = self._context.Pipe(duplex=True)
             preview_queue = self._context.Queue(maxsize=2)
+            # A small lock-free breadcrumb survives a native stall or worker
+            # termination. Never block recovery on a lock owned by that worker.
+            self._progress = self._context.RawArray("c", 160)
             process = self._context.Process(
                 target=_camera_worker_main,
                 args=(
                     child_connection,
                     preview_queue,
+                    self._progress,
                     self._factory_path,
                     self._factory_kwargs,
                 ),
@@ -362,6 +370,14 @@ class IsolatedCameraBackend:
                 self._request_sequence += 1
                 request_id = self._request_sequence
                 self._active_request = command
+                progress = self._progress
+                progress.value = b"dispatched"
+                worker_pid = process.pid
+
+            def diagnostic() -> str:
+                phase = progress.value.decode("ascii", errors="replace")
+                return f"worker={worker_pid} generation={generation} stage={phase}"
+
             request = {
                 "id": request_id,
                 "command": command,
@@ -373,7 +389,7 @@ class IsolatedCameraBackend:
                 if not connection.poll(max(0.001, timeout_seconds)):
                     self._terminate_worker(expected_generation=generation)
                     raise CameraWorkerTimeout(
-                        f"Camera {command} exceeded its {timeout_seconds:.3f} second deadline.",
+                        f"Camera {command} exceeded its {timeout_seconds:.3f} second deadline. {diagnostic()}",
                         error_type="CameraWorkerTimeout",
                     )
                 response = connection.recv()
@@ -383,7 +399,7 @@ class IsolatedCameraBackend:
                 self._terminate_worker(expected_generation=generation)
                 detail = str(exc).strip() or "connection closed without a response"
                 raise CameraWorkerExited(
-                    f"Camera worker exited during {command}: {detail}",
+                    f"Camera worker exited during {command}: {detail}. {diagnostic()}",
                     error_type=type(exc).__name__,
                 ) from exc
             finally:

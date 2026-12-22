@@ -599,3 +599,105 @@ def test_capture_finalization_and_preview_queue_are_idempotent(
     assert len(enqueue_calls) == 1
     capture.shutdown()
     camera.shutdown()
+
+
+def test_overnight_timeout_rejoins_grid_and_keeps_stop_time(config_service, recording_logger):
+    from dataclasses import replace
+    import json
+
+    cfg = config_service.get()
+    config_service.replace(replace(cfg, reliability=replace(
+        cfg.reliability, camera_restart_delay_seconds=1, camera_restart_timeout_seconds=20,
+        watchdog_grace_seconds=5, capture_timeout_margin_seconds=5,
+    )))
+    clock = FakeClock(datetime(2026, 12, 22, 1, 1, 9).astimezone())
+    camera, storage, capture, _ = make_services(config_service, recording_logger, clock)
+    original = camera._backend.capture_file
+    attempts = []
+
+    def capture_image(path):
+        attempts.append(clock.monotonic())
+        assert camera._backend._exposure_time_seconds == 11
+        if len(attempts) == 2:
+            clock.advance(60)
+            raise TimeoutError("stalled camera")
+        if len(attempts) == 3:
+            # Fresh sensor startup is longer than the 26 s restart budget.
+            clock.advance(56)
+            assert capture._progress_deadline_monotonic > clock.monotonic()
+        else:
+            clock.advance(12)
+        original(path)
+
+    camera._backend.capture_file = capture_image
+    try:
+        started = capture.start_timelapse(mission_name="overnight", interval_seconds=20,
+                                          duration_seconds=180, exposure_time_seconds=11)
+        terminal = wait_for_terminal(capture)
+        metadata = storage.mission(started["mission_id"])
+        assert terminal["state"] == "completed"
+        assert metadata["stop_at"] == started["stop_at"]
+        assert attempts == [0, 20, 100, 160]
+        assert clock.monotonic() == 180
+        assert metadata["skipped_capture_slots"] == 6
+        assert metadata["capture_failures"][0]["slot_index"] == 1
+        assert metadata["recovery_attempt_details"][0]["retry_slot"] == 5
+        log = config_service.project_root / started["destination"] / "logs/exposure.jsonl"
+        assert [json.loads(line)["slot_index"] for line in log.read_text().splitlines()] == [0, 5, 8]
+    finally:
+        capture.shutdown()
+        camera.shutdown()
+
+
+def test_repeated_timeouts_stop_at_retry_limit(config_service, recording_logger):
+    clock = FakeClock(datetime.now().astimezone())
+    camera, storage, capture, _ = make_services(config_service, recording_logger, clock)
+    attempts = []
+
+    def always_stall(path):
+        attempts.append(clock.monotonic())
+        raise TimeoutError("stalled during request")
+
+    camera._backend.capture_file = always_stall
+    try:
+        started = capture.start_timelapse(mission_name="repeat", interval_seconds=20, duration_seconds=300)
+        assert wait_for_terminal(capture)["state"] == "failed"
+        metadata = storage.mission(started["mission_id"])
+        assert attempts == [0, 20, 40, 60]
+        assert metadata["failure_code"] == "camera_recovery_exhausted"
+        assert "stalled during request" in metadata["failure_message"]
+        assert metadata["recovery_attempt_count"] == 3
+        assert metadata["skipped_capture_slots"] == 4
+    finally:
+        capture.shutdown()
+        camera.shutdown()
+
+
+def test_timeout_keeps_adaptive_controller_and_request(config_service, recording_logger):
+    import json
+
+    clock = FakeClock(datetime.now().astimezone())
+    camera, storage, capture, _ = make_services(config_service, recording_logger, clock)
+    original = camera._backend.capture_file
+    shutters = []
+
+    def transient_timeout(path):
+        shutters.append(camera._backend._exposure_time_seconds)
+        if len(shutters) == 2:
+            raise TimeoutError("stalled camera")
+        original(path)
+
+    camera._backend.capture_file = transient_timeout
+    try:
+        started = capture.start_timelapse(mission_name="adaptive", interval_seconds=20,
+                                          duration_seconds=80, adaptive_exposure=True)
+        assert wait_for_terminal(capture)["state"] == "completed"
+        log = config_service.project_root / started["destination"] / "logs/adaptive-exposure.jsonl"
+        data = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [row["slot_index"] for row in data] == [0, 2, 3]
+        assert shutters[1] == shutters[2] == data[0]["next_exposure_seconds"] > 0
+        assert data[1]["requested_exposure_seconds"] == shutters[2]
+        assert data[1]["controller_state"] != "Native metering"
+    finally:
+        capture.shutdown()
+        camera.shutdown()

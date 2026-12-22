@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import multiprocessing
 import time
 from dataclasses import asdict
@@ -320,7 +321,7 @@ def test_native_style_hung_capture_is_killed_and_mission_continues(
     started = capture.start_timelapse(
         mission_name="hung-worker",
         interval_seconds=1,
-        frame_count=2,
+        frame_count=3,  # The timed-out slot is lost; never replay it.
     )
     terminal, seen = wait_for_terminal(capture)
     metadata = storage.mission(started["mission_id"])
@@ -338,6 +339,11 @@ def test_native_style_hung_capture_is_killed_and_mission_continues(
     ]
     assert metadata["frames_captured"] == 2
     assert metadata["capture_failures"][0]["failure_kind"] == "timeout"
+    assert metadata["stop_at"] == started["stop_at"]
+    assert metadata["skipped_capture_slots"] == 1
+    assert metadata["recovery_attempt_details"][0]["retry_slot"] == 1
+    log = config_service.project_root / started["destination"] / "logs/exposure.jsonl"
+    assert [json.loads(row)["slot_index"] for row in log.read_text().splitlines()] == [1, 2]
     assert metadata["recovery_attempt_count"] == 1, metadata[
         "recovery_attempt_details"
     ]
@@ -355,6 +361,22 @@ def test_native_style_hung_capture_is_killed_and_mission_continues(
     assert recovered_preview is not None
     capture.shutdown()
     camera.shutdown()
+
+
+def test_restart_deadline_cannot_abort_a_valid_long_retry(config_service, recording_logger):
+    camera, _, capture = make_isolated_services(
+        config_service, recording_logger, capture_actions=[],
+    )
+    try:
+        capture._monotonic = lambda: 100.0
+        capture._progress_deadline_monotonic = 126.0
+        capture._capture_operation_started(60.0)
+        assert capture._progress_deadline_monotonic > 160.0
+        assert capture._capture_deadline_monotonic == 160.0
+    finally:
+        capture._capture_operation_finished()
+        capture.shutdown()
+        camera.shutdown()
 
 
 def test_capture_exception_recovers_and_retries_same_frame_number(

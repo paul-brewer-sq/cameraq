@@ -378,6 +378,11 @@ class CaptureService:
         with self._lock:
             self._capture_started_monotonic = started
             self._capture_deadline_monotonic = started + timeout_seconds
+            # A reopened camera can take most of the capture budget on its
+            # first long exposure. The restart deadline no longer applies.
+            self._progress_deadline_monotonic = (
+                self._capture_deadline_monotonic + self._config.get().reliability.watchdog_grace_seconds
+            )
             self._watchdog_abort_issued = False
 
     def _capture_operation_finished(self) -> None:
@@ -803,12 +808,33 @@ class CaptureService:
             result["exposure_time_seconds"] = selected_exposure
             return result
 
+    def _reserve_retry_slot(
+        self, settings: TimelapseConfig, exposure: float, timeout: float,
+    ) -> int:
+        """After timeout, resume on the original grid without a catch-up burst."""
+        with self._lock:
+            self._ensure_frame_may_start_locked(exposure)
+            self._skip_missed_slots_locked(settings)
+            slot = self._status["next_capture_slot_index"]
+            target = self._slot_origin_monotonic + slot * settings.interval_seconds
+            if target >= self._stop_deadline_monotonic or target + exposure > self._stop_deadline_monotonic:
+                raise _MissionDurationReached()
+            self._set_expected_progress_deadline(target, timeout)
+        if self._wait_provider(self._stop_event, max(0, target - self._monotonic())):
+            raise _CaptureCancelled()
+        with self._lock:
+            self._ensure_frame_may_start_locked(exposure)
+            self._status["next_capture_slot_index"] = slot + 1
+            self._storage.update_active(next_capture_slot_index=slot + 1)
+        return slot
+
     def _capture_frame(
         self,
         *,
         timelapse: bool,
         exposure_time_seconds: float = 0.0,
         ceiling: float | None = None,
+        settings: TimelapseConfig | None = None,
     ) -> dict[str, Any]:
         timeout_seconds = self._capture_timeout_seconds(exposure_time_seconds)
         policy = self._config.get().reliability
@@ -835,6 +861,7 @@ class CaptureService:
                 recovery_attempt=None,
             )
 
+        retry_slot = None
         for recovery_attempt in range(1, policy.max_recovery_attempts + 1):
             if timelapse:
                 with self._lock:
@@ -898,6 +925,10 @@ class CaptureService:
             try:
                 self._camera.recover_camera(exposure_time_seconds)
                 detail["camera_reinitialized"] = True
+                self._logger.info(
+                    "Camera reopened for %s, attempt %s, shutter %.6f s, capture budget %.3f s.",
+                    current.get("mission_id"), recovery_attempt, exposure_time_seconds, timeout_seconds,
+                )
             except Exception as exc:
                 last_error = exc
                 detail["completed_at"] = self._now_iso()
@@ -913,6 +944,9 @@ class CaptureService:
 
             if timelapse:
                 try:
+                    if self._last_capture_failure_was_timeout and settings is not None:
+                        retry_slot = self._reserve_retry_slot(settings, exposure_time_seconds, timeout_seconds)
+                        detail["retry_slot"] = retry_slot
                     with self._lock:
                         self._ensure_frame_may_start_locked(
                             exposure_time_seconds
@@ -950,6 +984,8 @@ class CaptureService:
                 continue
 
             recovered_at = self._now_iso()
+            if retry_slot is not None:
+                result["retry_slot"] = retry_slot
             detail["completed_at"] = recovered_at
             detail["retry_succeeded"] = True
             self._append_recovery_detail(detail)
@@ -1076,6 +1112,13 @@ class CaptureService:
             "watchdog_triggered_at": self._watchdog_triggered_at,
         }
         self._last_capture_failure_was_timeout = failure["failure_kind"] == "timeout"
+        if self._last_capture_failure_was_timeout and current.get("mission_type") == "timelapse":
+            # The failed slot was reserved before invoking the camera.
+            with self._lock:
+                failure["slot_index"] = self._status["next_capture_slot_index"] - 1
+                skipped = self._status["skipped_capture_slots"] + 1
+                self._status["skipped_capture_slots"] = skipped
+                self._storage.update_active(skipped_capture_slots=skipped)
         failures.append(failure)
         consecutive = int(current.get("consecutive_capture_failures", 0)) + 1
         self._storage.record_error(
@@ -1926,7 +1969,9 @@ class CaptureService:
                     timelapse=True,
                     exposure_time_seconds=frame_exposure,
                     ceiling=controller.target if adaptive_frame else None,
+                    settings=settings,
                 )
+                slot_index = result.get("retry_slot", slot_index)
                 elapsed = self._monotonic() - capture_started
                 with self._lock:
                     self._status["frames_captured"] = result["frame_number"]

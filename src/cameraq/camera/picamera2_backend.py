@@ -48,6 +48,7 @@ class OrientedPreviewOutput(io.BufferedIOBase):
 
 class Picamera2Backend:
     def __init__(self) -> None:
+        self.capture_progress: Any = None
         self._camera: Any = None
         self._encoder: Any = None
         self._started = False
@@ -200,9 +201,14 @@ class Picamera2Backend:
             self._recreate_camera()
             return self._capture_file_once(path, metered=metered, ceiling=ceiling)
 
+    def _stage(self, message: str) -> None:
+        if self.capture_progress is not None:
+            self.capture_progress.value = message.encode("ascii", errors="replace")[:159]
+
     def _capture_file_once(self, path: Path, *, metered: bool, ceiling: float | None = None) -> dict[str, Any] | None:
         started_for_capture = not self._started
         if started_for_capture:
+            self._stage("starting camera")
             self._camera.start()
             self._started = True
             time.sleep(0.75)
@@ -219,7 +225,9 @@ class Picamera2Backend:
                 self._camera.capture_file(str(path), name="main", format="jpeg")
         finally:
             if started_for_capture:
+                self._stage("stopping camera")
                 self._stop_camera()
+            self._stage("returning result")
 
     def _capture_metered_request(self, path: Path, ceiling: float | None) -> dict[str, Any] | None:
         target = round(self._exposure_time_seconds * 1e6)
@@ -237,10 +245,13 @@ class Picamera2Backend:
             self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
         )
         discarded = 0
+        observed = None
         maximum_us = int(ceiling * 1e6) if ceiling is not None else None
         while time.monotonic() < deadline:
+            self._stage(f"awaiting request target_us={target} last_us={observed} discarded={discarded}")
             request = self._camera.capture_request()
             try:
+                self._stage("reading exposure metadata")
                 metadata = request.get_metadata()
                 observed = metadata.get("ExposureTime")
                 if maximum_us is not None and (observed is None or observed > maximum_us):
@@ -257,6 +268,7 @@ class Picamera2Backend:
                 ):
                     discarded += 1
                     continue
+                self._stage(f"saving JPEG actual_us={observed} discarded={discarded}")
                 if self._software_orientation:
                     image = apply_pillow_orientation(
                         request.make_image("main"), self._config.orientation
@@ -271,8 +283,12 @@ class Picamera2Backend:
                     "settling_frames_discarded": discarded,
                 }
             finally:
+                self._stage(f"releasing request actual_us={observed} discarded={discarded}")
                 request.release()
-        raise RuntimeError(f"Camera did not settle at requested exposure {target} us.")
+        raise RuntimeError(
+            f"Camera did not settle at requested exposure {target} us. "
+            f"Last observed {observed} us, discarded {discarded} requests."
+        )
 
     def set_exposure(self, exposure_time_seconds: float) -> None:
         if self._camera is None or self._config is None:
