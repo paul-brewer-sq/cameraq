@@ -589,21 +589,31 @@ function updateSystem(system) {
   updateHeaderHealth();
 }
 
-function updateLogs(entries) {
-  const nearBottom = ui.logEntries.scrollHeight - ui.logEntries.scrollTop - ui.logEntries.clientHeight < 45;
-  ui.logEntries.replaceChildren();
-  if (!entries.length) {
-    const empty = document.createElement("div");
-    empty.className = "log-empty";
-    empty.textContent = "No visible log entries";
-    ui.logEntries.append(empty);
-    return;
+const logView = { buffer: [], displayed: [], cleared: new Set(), level: "ALL" };
+
+function matchesLevel(entry, level) {
+  return level === "ALL" || entry.level === level || (level === "ERROR" && entry.level === "CRITICAL");
+}
+
+function hasLogSelection() {
+  const selection = window.getSelection();
+  return selection && !selection.isCollapsed && ui.logEntries.contains(selection.anchorNode);
+}
+
+function renderLog() {
+  const entries = logView.buffer;
+  logView.displayed = entries.filter(entry => matchesLevel(entry, logView.level));
+  for (const button of ui.logFilters.querySelectorAll("button")) {
+    const level = button.dataset.level;
+    button.setAttribute("aria-pressed", String(logView.level === level));
+    button.querySelector("span").textContent = entries.filter(entry => matchesLevel(entry, level)).length;
   }
-  for (const entry of entries) {
+  const rows = document.createDocumentFragment();
+  for (const entry of logView.displayed) {
     const row = document.createElement("div");
     row.className = `log-entry ${entry.level.toLowerCase()}`;
     for (const [className, value] of [
-      ["log-time", formatTimestamp(entry.timestamp)],
+      ["log-time", entry.timestamp.slice(0, 19).replace("T", " ")],
       ["log-level", entry.level],
       ["log-source", entry.source],
       ["log-message", entry.message],
@@ -613,9 +623,90 @@ function updateLogs(entries) {
       item.textContent = value;
       row.append(item);
     }
-    ui.logEntries.append(row);
+    rows.append(row);
   }
-  if (nearBottom) ui.logEntries.scrollTop = ui.logEntries.scrollHeight;
+  if (!logView.displayed.length) {
+    const empty = document.createElement("div");
+    empty.className = "log-empty";
+    empty.textContent = entries.length ? "No matching entries" : "No visible entries. Saved logs are available in Open Full Log.";
+    rows.append(empty);
+  }
+  ui.logEntries.replaceChildren(rows);
+  ui.copyLog.disabled = !logView.displayed.length;
+  ui.logPending.textContent = "";
+  ui.logEntries.scrollTop = ui.logAuto.checked ? ui.logEntries.scrollHeight : 0;
+}
+
+function updateLogs(entries) {
+  const previous = logView.buffer.at(-1)?.id;
+  logView.buffer = entries.filter(entry => !logView.cleared.has(entry.id));
+  if (ui.logEntries.childElementCount && previous === logView.buffer.at(-1)?.id) return;
+  // Freeze the rendered snapshot during review, even as the server's ring rolls over.
+  if (hasLogSelection()) ui.logAuto.checked = false;
+  if (!ui.logAuto.checked && ui.logEntries.childElementCount) {
+    ui.logPending.textContent = "Updates paused";
+    return;
+  }
+  renderLog();
+}
+
+function copyPlainText(text) {
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = "position:fixed;left:0;top:0;opacity:0";
+  const previous = document.activeElement;
+  document.body.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, text.length);
+    if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
+  } finally {
+    field.remove();
+    previous?.focus({ preventScroll: true });
+  }
+}
+
+async function copyLog() {
+  const text = logView.displayed.map(entry =>
+    `${entry.timestamp} ${entry.level} ${entry.source} ${entry.message}`
+  ).join("\n");
+  if (!text) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(text); }
+      catch { copyPlainText(text); }
+    } else copyPlainText(text);
+    notify("Log copied");
+  } catch {
+    notify("Clipboard blocked. Select the log text and copy it manually.", true);
+  }
+}
+
+function bindLogControls() {
+  ui.copyLog.addEventListener("click", copyLog);
+  for (const button of ui.logFilters.querySelectorAll("button")) {
+    button.addEventListener("click", () => {
+      logView.level = button.dataset.level;
+      renderLog();
+    });
+  }
+  ui.logEntries.addEventListener("scroll", () => {
+    const box = ui.logEntries;
+    if (box.scrollHeight - box.clientHeight - box.scrollTop > 8) ui.logAuto.checked = false;
+  });
+  ui.logAuto.addEventListener("change", () => {
+    if (ui.logAuto.checked) renderLog();
+  });
+  ui.clearLog.addEventListener("click", () => {
+    // Keep clearing local to this tab. The disk and other operators are untouched.
+    logView.cleared = new Set([...logView.cleared, ...logView.buffer.map(e => e.id)].slice(-200));
+    logView.buffer = [];
+    ui.logAuto.checked = true;
+    renderLog();
+    notify("View cleared. Saved logs retained.");
+  });
 }
 
 const modeNames = {
@@ -909,7 +1000,7 @@ async function pollLogs() {
   if (logPolling) return;
   logPolling = true;
   try {
-    const entries = await api("/api/logs?limit=50");
+    const entries = await api("/api/logs?limit=200");
     runUiUpdate("updateLogs", () => updateLogs(entries));
   }
   catch (error) { if (state.connected) notify(error.message, true); }
@@ -1044,7 +1135,7 @@ function bindEvents() {
     if ([ui.intervalSeconds, ui.exposureTimeSeconds].includes(event.target)) ui.allowSkips.checked = false;
     editSettings();
   });
-  ui.clearLog.addEventListener("click", () => action("logs", () => api("/api/logs/clear-view", { method: "POST" }), "Visible log cleared").then(pollLogs).catch(() => {}));
+  bindLogControls();
 }
 
 async function initialize() {

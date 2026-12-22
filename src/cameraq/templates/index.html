@@ -195,9 +195,28 @@
                 <p class="eyebrow">Activity</p>
                 <h2 id="log-heading">Recent Log</h2>
               </div>
-              <button id="clear-log" class="text-button" type="button">Clear View</button>
+              <div class="log-actions">
+                <button id="copy-log" type="button">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></svg>Copy Log
+                </button>
+                <a href="/api/logs/full" target="_blank" rel="noopener noreferrer">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7L10 14m0-10H4v16h16v-6"/></svg>Open Full Log
+                </a>
+                <a href="/api/logs/download" download>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>Download Log
+                </a>
+                <button id="clear-log" type="button" title="Clear this view only. Saved logs are retained.">Clear View</button>
+              </div>
             </div>
-            <div id="log-entries" class="log-entries" role="log" aria-live="polite"></div>
+            <div class="log-toolbar">
+              <div id="log-filters" role="group" aria-label="Filter by severity">
+                {% for level in ['All', 'Info', 'Warning', 'Error'] %}
+                <button type="button" data-level="{{ level|upper }}" aria-pressed="{{ 'true' if loop.first else 'false' }}">{{ level }} <span></span></button>
+                {% endfor %}
+              </div>
+              <label class="log-follow"><span id="log-pending"></span><input type="checkbox" id="log-auto" checked> Auto-scroll</label>
+            </div>
+            <div id="log-entries" class="log-entries" role="log" aria-label="Recent diagnostic messages" tabindex="0"></div>
           </section>
         </section>
 

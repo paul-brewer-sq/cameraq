@@ -998,3 +998,25 @@ def test_v2_failed_replace_preserves_saved_config(app, client, monkeypatch):
             config.replace(config.propose_timelapse(v2_plan("auto")))
     assert config.get().to_dict() == saved
     assert config.path.read_bytes() == original
+
+
+def test_persisted_log_endpoints_are_fixed_private_and_read_only(app, client):
+    log = app.extensions["cameraq_services"].logging
+    logger = log.get_logger("camera")
+    logger.error("Timeout at frame 921\nTraceback (most recent call last):\n  File \"/home/name/cameraq/src/cameraq/camera/service.py\", line 241")
+    logger.warning("Authorization: Bearer do-not-export")
+    logger.info("password=hunter2")
+    full = client.get("/api/logs/full?path=/etc/passwd")
+    assert full.mimetype == "text/plain"
+    assert full.headers["Content-Disposition"].startswith("inline")
+    assert full.headers["X-Content-Type-Options"] == "nosniff"
+    assert b"Timeout at frame 921\nTraceback" in full.data
+    assert b"src/cameraq/camera/service.py" in full.data
+    for secret in (b"/home/name", b"hunter2", b"do-not-export"):
+        assert secret not in full.data
+        assert secret not in client.get("/api/logs").data
+    assert_success(client.post("/api/logs/clear-view"))
+    downloaded = client.get("/api/logs/download")
+    assert downloaded.headers["Content-Disposition"].startswith('attachment; filename="cameraq-')
+    assert downloaded.data == full.data
+    assert client.get("/api/logs/full/etc/passwd").status_code == 404

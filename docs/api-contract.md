@@ -554,7 +554,7 @@ Suggested power status:
 
 ### GET `/api/logs?limit=200`
 
-Returns recent log entries.
+Returns recent application entries, including an opaque ID for each record. The browser uses the last 200 entries.
 
 Suggested entry:
 
@@ -567,11 +567,18 @@ Suggested entry:
 }
 ```
 
+### GET `/api/logs/full` and `/api/logs/download`
+
+Both serve UTF-8 text from the retained application files in chronological order.
+The first opens inline and the second downloads a timestamped attachment. Neither
+accepts file paths. Browser exports redact sensitive lines and local path prefixes.
+The recent panel clears its display locally in the current tab.
+
 ### POST `/api/logs/clear-view`
 
 Clears the browser-visible in-memory log buffer only.
 
-It shall not delete persistent log files unless a separate explicit function is added later.
+Persistent files are never cleared by this endpoint.
 
 Mission lifecycle entries use Raspberry Pi local date/time with seconds and timezone,
 including `Time-lapse scheduled for …`, `Scheduled time-lapse started at …`,

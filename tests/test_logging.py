@@ -107,3 +107,28 @@ def test_camera_initialization_failure_is_visible_on_terminal(
         encoding="utf-8"
     )
     service.shutdown()
+
+
+def test_restart_rotation_selection_and_clear_do_not_change_saved_log(tmp_path):
+    path = tmp_path / "cameraq.log"
+    service = LoggingService(path)
+    service.get_logger("camera").warning("before restart\nsecond line")
+    service.file_handler.doRollover()
+    service.get_logger("camera").info("after rotation")
+    service.shutdown()
+    unrelated = tmp_path / "unrelated"
+    unrelated.write_text("unrelated system output")
+    (tmp_path / "cameraq.log.2").symlink_to(unrelated)
+    service = LoggingService(path)
+    try:
+        assert service.recent()[0]["message"] == "before restart\nsecond line"
+        text = "".join(service.persisted())
+        assert text.index("before restart") < text.index("after rotation")
+        assert "unrelated" not in text
+        service.clear_view()
+        assert not service.recent()
+        assert "".join(service.persisted()) == text
+        assert service.file_handler.maxBytes == 5 * 1024 * 1024
+        assert service.file_handler.backupCount == 3
+    finally:
+        service.shutdown()

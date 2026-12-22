@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from datetime import datetime
 from typing import Any, Iterable
 
 from flask import Blueprint, Response, current_app, request, send_file, stream_with_context
@@ -419,6 +420,32 @@ def logs():
     if not 1 <= limit <= 1000:
         raise CameraQError("invalid_limit", "Log limit must be between 1 and 1000.", 400)
     return success(services().logging.recent(limit))
+
+
+@api.get("/logs/full")
+@api.get("/logs/download")
+def persisted_log():
+    log = services().logging
+    download = request.path.endswith("/download")
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H%M%S%z")
+    disposition = "attachment" if download else "inline"
+
+    def chunks():
+        buffer = bytearray()
+        for line in log.persisted():
+            buffer.extend(line.encode("utf-8"))
+            if len(buffer) >= 65536:
+                yield bytes(buffer)
+                buffer.clear()
+        if buffer:
+            yield bytes(buffer)
+
+    return Response(chunks(), mimetype="text/plain", headers={
+        "Content-Disposition": f'{disposition}; filename="cameraq-{stamp}.txt"',
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+    })
 
 
 @api.post("/logs/clear-view")

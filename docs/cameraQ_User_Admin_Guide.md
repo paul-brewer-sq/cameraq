@@ -468,7 +468,12 @@ condition cleared. This readout does not report a battery percentage.
 | Control/readout | Purpose | Caution |
 |---|---|---|
 | Log list | Shows up to 200 recent user-relevant entries with time, level, source, and message | Routine polling and access requests are intentionally quiet |
-| Clear View | Clears the browser-visible/in-memory view | It does not delete `logs/cameraq.log` or the system journal |
+| Severity | Show all events, info, warnings or errors | Critical events appear under Error |
+| Auto-scroll | Follow incoming events | Scrolling back pauses updates. Re-enable to catch up |
+| Copy Log | Copy every displayed entry including multiline messages | Applies the current severity filter |
+| Open Full Log | Open saved diagnostic text in a new tab | Use browser Find for a frame number or mission ID |
+| Download Log | Save a timestamped text file of retained records | Contains mission details, so review before sharing |
+| Clear View | Clear the display for this tab | It does not delete `logs/cameraq.log` or the system journal |
 | Footer hostname | Confirms the node name | Useful when operating more than one node |
 | Footer CPU/RAM | Compact live load readout | Use the System panel for fuller context |
 | Notifications | Temporary success/error message after actions | A notification disappearing does not erase the corresponding log entry |

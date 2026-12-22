@@ -167,7 +167,15 @@ Tests use the mock backend and temporary storage; they do not require a physical
 
 The persistent log and browser Log pane retain normal `INFO` events such as preview
 changes, captures, time-lapse progress, configuration updates, and application lifecycle
-events. Clearing the browser view does not delete `logs/cameraq.log`.
+events. **Open Full Log** and **Download Log** include the current file and up to
+three older generations, each rotated at 5 MiB. **Clear View** only affects the
+current tab. At startup, the recent buffer reads up to 256 KiB of saved history.
+Use browser Find in the full log to locate a mission ID, a worker phase or a traceback.
+
+A camera timeout consumes its slot. After recovery the scheduler waits for the
+next available slot on the original schedule. It retains the original end time,
+shutter and Adaptive state. A retry gets the normal capture deadline even when
+its first long exposure takes longer than camera reinitialization.
 
 A mission contains metadata and uniquely numbered JPEGs:
 
