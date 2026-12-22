@@ -701,3 +701,26 @@ def test_timeout_keeps_adaptive_controller_and_request(config_service, recording
     finally:
         capture.shutdown()
         camera.shutdown()
+
+
+def test_scheduled_wakeup_jitter_keeps_first_frame_and_original_cadence(
+    config_service, recording_logger
+) -> None:
+    clock = FakeClock(datetime(2026, 12, 22, 12, 0).astimezone())
+    camera, storage, capture, starts = make_services(config_service, recording_logger, clock)
+    try:
+        job = capture.start_timelapse(
+            mission_name="scheduled-wake",
+            interval_seconds=3,
+            duration_seconds=8,
+            start_options={"start_mode": "delay", "delay_minutes": 1},
+        )
+        clock.advance(60.0002)
+        capture._schedule_wake.set()
+        terminal = wait_for_terminal(capture)
+        assert [round(value, 4) for value in starts] == [60.0002, 63.0, 66.0]
+        assert terminal["skipped_capture_slots"] == 0
+        assert storage.active()["stop_at"] == job["stop_at"]
+    finally:
+        capture.shutdown()
+        camera.shutdown()

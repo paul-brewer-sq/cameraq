@@ -1395,7 +1395,10 @@ class CaptureService:
             or 0
         )
         skipped = int(current.get("skipped_capture_slots", 0) or 0)
-        if restoring or self._status.get("scheduled_start_at"):
+        # Only a resumed running mission must skip a partially elapsed slot.
+        # A newly fired schedule wakes slightly after its target. Treat it as
+        # a fresh start and let the post-setup check skip fully missed intervals.
+        if restoring:
             elapsed_from_origin = max(
                 0.0, (self._now() - slot_origin).total_seconds()
             )
