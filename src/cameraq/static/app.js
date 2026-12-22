@@ -14,7 +14,6 @@ const ui = new Proxy(uiElements, {
   },
 });
 const state = {
-  connected: false,
   pending: new Set(),
   camera: null,
   config: null,
@@ -99,29 +98,50 @@ async function api(path, options = {}) {
     init.headers = { "Content-Type": "application/json", ...(init.headers || {}) };
     init.body = JSON.stringify(init.body);
   }
-  let response;
+  // Bound background reads, including response bodies. A capture command can
+  // legitimately take much longer and must never be retried by the browser.
+  const controller = !init.method ? new AbortController() : null;
+  if (controller) init.signal = controller.signal;
+  const timer = controller && setTimeout(() => controller.abort(), 4000);
+  let response, payload;
   try {
     response = await fetch(path, init);
+    payload = await response.json();
   } catch (error) {
-    setConnection(false);
-    throw new Error("cameraQ is unreachable");
+    throw new Error(controller?.signal.aborted ? "Request timed out" : "Unable to read cameraQ response");
+  } finally {
+    if (controller) clearTimeout(timer);
   }
-  const payload = await response.json().catch(() => null);
   if (!response.ok || !payload?.ok) {
-    setConnection(true);
     const error = new Error(payload?.error?.message || `Request failed (${response.status})`);
     error.status = response.status;
     throw error;
   }
-  setConnection(true);
   return payload.data;
 }
 
-function setConnection(connected) {
-  state.connected = connected;
+let missedStatus = 0;
+function showConnection(label, tone) {
   const badge = ui.connectionBadge;
-  badge.className = `status-badge ${connected ? "good" : "danger"}`;
-  badge.innerHTML = `<span class="status-dot"></span>${connected ? "Connected" : "Disconnected"}`;
+  if (badge.textContent === label) return;
+  badge.className = `status-badge ${tone}`;
+  badge.innerHTML = `<span class="status-dot"></span>${label}`;
+}
+
+function recordStatus(ok, elapsed) {
+  missedStatus = ok ? 0 : missedStatus + 1;
+  if (missedStatus >= 2) {
+    showConnection("Disconnected", "danger");
+    if (state.previewUrlActive) {
+      detachStream();
+      ui.previewMessage.textContent = "Preview interrupted";
+      ui.previewDetail.textContent = "Waiting for the camera connection";
+    }
+  } else if (!ok || elapsed >= 1500) {
+    showConnection("Degraded", "warning");
+  } else {
+    showConnection("Connected", "good");
+  }
 }
 
 function notify(message, error = false) {
@@ -201,7 +221,7 @@ async function action(name, callback, successMessage) {
   try {
     const result = await callback();
     if (successMessage) notify(successMessage);
-    await pollFast();
+    if (name !== "preview") await pollFast();
     return result;
   } catch (error) {
     notify(error.message, true);
@@ -382,7 +402,16 @@ function updateCamera(camera) {
   updateControls();
 }
 
+// Release only this viewer. Preview and capture are shared appliance state.
+function detachStream() {
+  state.previewUrlActive = false;
+  ui.previewImage.removeAttribute("src");
+  ui.previewFrame.classList.remove("active");
+  ui.liveIndicator.hidden = true;
+}
+
 function updatePreview(camera) {
+  if (document.hidden) return;
   if (camera.preview_active) {
     ui.liveIndicator.hidden = false;
     ui.previewMessage.textContent = "Preview starting";
@@ -392,10 +421,7 @@ function updatePreview(camera) {
       ui.previewImage.src = `/api/camera/preview/stream?session=${Date.now()}`;
     }
   } else {
-    state.previewUrlActive = false;
-    ui.previewImage.removeAttribute("src");
-    ui.previewFrame.classList.remove("active");
-    ui.liveIndicator.hidden = true;
+    if (state.previewUrlActive || !ui.liveIndicator.hidden) detachStream();
     ui.previewMessage.textContent = !camera.available
       ? "Camera unavailable"
       : camera.state === "error"
@@ -957,58 +983,87 @@ function updateControls() {
 }
 
 let fastPolling = false;
+let previewRevision = 0;
 async function pollFast() {
-  if (fastPolling) return;
+  if (fastPolling || document.hidden) return;
   fastPolling = true;
+  const revision = previewRevision;
+  const started = performance.now();
+  const slow = setTimeout(() => {
+    if (missedStatus < 2) showConnection("Degraded", "warning");
+  }, 1500);
   try {
-    const [summary, camera, timelapse] = await Promise.all([
-      api("/api/status"), api("/api/camera/status"), api("/api/timelapse/status"),
-    ]);
+    const summary = await api("/api/status");
+    recordStatus(true, performance.now() - started);
     runUiUpdate("pollFast", () => { ui.versionLabel.textContent = `v${summary.version}`; });
-    runUiUpdate("updateCamera", () => updateCamera(camera));
-    runUiUpdate("updateTimelapse", () => updateTimelapse(timelapse));
+    // An older status response must not undo a newer preview command.
+    if (revision === previewRevision && !state.pending.has("preview")) {
+      runUiUpdate("updateCamera", () => updateCamera(summary.camera));
+    }
+    runUiUpdate("updateStorage", () => updateStorage(summary.storage));
+    runUiUpdate("updateTimelapse", () => updateTimelapse(summary.timelapse));
     runUiUpdate("updateMission", () => updateMission(summary.active_mission));
   } catch (error) {
-    if (state.connected) notify(error.message, true);
+    recordStatus(false);
+    console.warn("Status poll failed", error.message);
   } finally {
+    clearTimeout(slow);
     fastPolling = false;
   }
 }
 
 let slowPolling = false;
 async function pollSlow() {
-  if (slowPolling) return;
+  if (slowPolling || document.hidden) return;
   slowPolling = true;
   try {
-    const [storage, system, config] = await Promise.all([
-      api("/api/storage/status"), api("/api/system/status"), api("/api/config"),
+    // Keep the guard until both requests settle, even if one fails early.
+    await Promise.allSettled([
+      api("/api/system/status").then(system => runUiUpdate("updateSystem", () => updateSystem(system)))
+        .catch(error => console.warn("System poll failed", error.message)),
+      api("/api/config").then(config => {
+        if (!state.dirty && !state.pending.has("settings") && JSON.stringify(config) !== JSON.stringify(state.config)) {
+          runUiUpdate("populateConfig", () => populateConfig(config));
+        }
+      }).catch(error => console.warn("Config poll failed", error.message)),
     ]);
-    if (!state.dirty && !state.pending.has("settings") && JSON.stringify(config) !== JSON.stringify(state.config)) {
-      populateConfig(config);
-    }
-    runUiUpdate("updateStorage", () => updateStorage(storage));
-    runUiUpdate("updateSystem", () => updateSystem(system));
-  } catch (error) {
-    if (state.connected) notify(error.message, true);
   } finally {
     slowPolling = false;
   }
 }
 
 let logPolling = false;
+let logCursor = "";
 async function pollLogs() {
-  if (logPolling) return;
+  if (logPolling || document.hidden) return;
   logPolling = true;
   try {
-    const entries = await api("/api/logs?limit=200");
-    runUiUpdate("updateLogs", () => updateLogs(entries));
+    const path = "/api/logs?limit=200" + (logCursor ? `&after=${logCursor}` : "");
+    const data = await api(path);
+    const { entries, reset } = Array.isArray(data) ? { entries: data, reset: true } : data;
+    if (!reset && !entries.length) return;
+    logCursor = entries.at(-1)?.id || "";
+    const recent = reset ? entries : logView.buffer.concat(entries).slice(-200);
+    runUiUpdate("updateLogs", () => updateLogs(recent));
+  } catch (error) {
+    console.warn("Log poll failed", error.message);
+  } finally {
+    logPolling = false;
   }
-  catch (error) { if (state.connected) notify(error.message, true); }
-  finally { logPolling = false; }
 }
 
 function bindEvents() {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) detachStream();
+    else {
+      pollFast();
+      pollSlow();
+      pollLogs();
+    }
+  });
+  window.addEventListener("pagehide", detachStream);
   ui.previewImage.addEventListener("load", () => {
+    if (!state.previewUrlActive) return;
     ui.previewFrame.classList.add("active");
     syncPreviewOverlayBounds();
   });
@@ -1026,10 +1081,12 @@ function bindEvents() {
       ui.previewMessage.textContent = "Preview starting";
       ui.previewDetail.textContent = "Waiting for camera frames";
     }
+    previewRevision++;
     const operation = previewActive ? "stop" : "start";
     const message = previewActive ? "Preview stopped" : "Preview started";
     action("preview", () => api(`/api/camera/preview/${operation}`, { method: "POST" }), message)
       .then((camera) => {
+        previewRevision++;
         if (camera) runUiUpdate("updateCamera", () => updateCamera(camera));
       })
       .catch(() => {
@@ -1151,13 +1208,10 @@ async function initialize() {
     return;
   }
   runUiUpdate("updateControls", updateControls);
-  try {
-    const config = await api("/api/config");
-    runUiUpdate("populateConfig", () => populateConfig(config));
-    await Promise.all([pollFast(), pollSlow(), pollLogs()]);
-  } catch (error) {
-    notify(error.message, true);
-  }
+  // Start independently so one unanswered request cannot prevent reconnects.
+  pollFast();
+  pollSlow();
+  pollLogs();
   setInterval(pollFast, 1500);
   setInterval(() => runUiUpdate("updateScheduledCountdown", updateScheduledCountdown), 1000);
   setInterval(pollLogs, 2000);

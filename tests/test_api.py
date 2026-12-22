@@ -50,6 +50,9 @@ def test_status_and_camera_endpoints_report_backend_state(client) -> None:
     status = assert_success(client.get("/api/status"))
     camera = assert_success(client.get("/api/camera/status"))
 
+    assert status["camera"] == camera
+    assert status["storage"]["supported"]
+    assert status["timelapse"]["state"] == "not_started"
     assert status["camera_state"] == "idle"
     assert camera["available"] is True
     assert camera["backend"] == "mock"
@@ -174,6 +177,9 @@ def test_preview_stream_returns_mjpeg_frame(client) -> None:
     assert response.status_code == 200
     assert response.mimetype == "multipart/x-mixed-replace"
     assert first_chunk.startswith(b"--frame\r\nContent-Type: image/jpeg")
+    headers, body = first_chunk.split(b"\r\n\r\n", 1)
+    assert body.endswith(b"\xff\xd9\r\n--frame\r\n")
+    assert int(headers.split(b"Content-Length: ")[1]) == len(body.removesuffix(b"\r\n--frame\r\n"))
     assert stopped["preview_active"] is False
 
 
@@ -1020,3 +1026,32 @@ def test_persisted_log_endpoints_are_fixed_private_and_read_only(app, client):
     assert downloaded.headers["Content-Disposition"].startswith('attachment; filename="cameraq-')
     assert downloaded.data == full.data
     assert client.get("/api/logs/full/etc/passwd").status_code == 404
+
+
+def test_log_cursor_delta_and_restart_are_memory_only(client, app, monkeypatch):
+    log = app.extensions["cameraq_services"].logging
+    monkeypatch.setattr(log, "persisted", lambda: pytest.fail("poll read disk history"))
+    logger = log.get_logger("poll")
+    logger.info("first")
+    record = assert_success(client.get("/api/logs?limit=2"))[-1]
+    url = "/api/logs?limit=2&after=" + record["id"]
+    assert assert_success(client.get(url)) == {"reset": False, "entries": []}
+    logger.warning("second\ntrace")
+    delta = assert_success(client.get(url))
+    assert not delta["reset"]
+    assert [entry["message"] for entry in delta["entries"]] == ["second\ntrace"]
+    logger.info("third")
+    snapshot = assert_success(client.get(url))
+    assert snapshot["reset"]
+    assert snapshot["entries"] == assert_success(client.get("/api/logs?limit=2"))
+    log.clear_view()
+    assert assert_success(client.get(url)) == {"reset": True, "entries": []}
+
+
+def test_status_available_while_camera_operation_is_busy(app):
+    from concurrent.futures import ThreadPoolExecutor
+
+    camera = app.extensions["cameraq_services"].camera
+    with ThreadPoolExecutor(max_workers=1) as pool, camera._operation_lock:
+        result = pool.submit(lambda: app.test_client().get("/api/status")).result(timeout=2)
+        assert assert_success(result)["camera"]["available"]

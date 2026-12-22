@@ -284,6 +284,13 @@ cameraQ has two pages:
 1. the **Control page** at `/`; and
 2. the **Media Library** at `/library`.
 
+Control checks status every 1.5 seconds while visible. **Degraded** means a
+check took at least 1.5 seconds or failed once. **Disconnected** means two
+consecutive failed checks. Each read has a four-second deadline. A healthy
+response restores **Connected**. System, configuration and log reads are
+independent. A hidden Control tab releases its own feed and resumes on return.
+Use Stop Preview to switch off the shared preview encoder for everyone.
+
 State belongs to the Raspberry Pi, not one browser. Multiple browsers see the same preview,
 mission, and time-lapse state. An action from one browser affects all connected users.
 
@@ -299,7 +306,7 @@ mission, and time-lapse state. An action from one browser affects all connected 
 | Item | Purpose and expected behavior | Caution |
 |---|---|---|
 | cameraQ wordmark | Returns to the Preview area | It does not reset state |
-| Connection badge | Shows whether browser API requests reach cameraQ | **Disconnected** can mean Wi-Fi changed, service stopped, or browser lost the node |
+| Connection badge | Shows the health of the Control status check | **Disconnected** can mean Wi-Fi changed, service stopped, or browser lost the node |
 | Camera badge | Summarizes camera availability and activity | **Unavailable** is a real hardware/backend fault; cameraQ does not silently use a mock camera |
 | Mission badge | Shows Ready, Scheduled, Capturing, Generating Preview, Completed, Canceled, or Failed | Mission state is shared across browsers |
 | Power badge | Shows clean, current, or historical Raspberry Pi power/throttling status | This is not a battery charge gauge |

@@ -218,3 +218,87 @@ test("the open mission card updates storage and releases the hold when 4K finish
   assert.equal(card.storageValue.textContent, "2.0 KB");
   assert.equal(card.remove.disabled, false);
 });
+
+function pollingPage(fetch) {
+  const page = vm.createContext({
+    fetch, AbortController, performance, setTimeout, clearTimeout,
+    console: { warn() {}, error() {} }, document: { addEventListener() {} },
+    names: uiNames, makeElement,
+  });
+  vm.runInContext(`${appSource}
+    for (const name of names) ui[name] = makeElement();
+    globalThis.badge = ui.connectionBadge;
+    globalThis.preview = ui.previewImage;
+    globalThis.view = state;
+  `, page);
+  return page;
+}
+
+const reply = data => ({ ok: true, json: async () => ({ ok: true, data }) });
+
+test("Only status drives reachability, with a warning before two misses", async () => {
+  let online = true;
+  const page = pollingPage(async path => {
+    if (!online || path !== "/api/status") throw Error("offline");
+    return reply({ version: "test" });
+  });
+  await page.pollFast();
+  await Promise.all([page.pollLogs(), page.pollSlow()]);
+  assert.match(page.badge.innerHTML, /Connected/);
+  page.recordStatus(true, 1900);
+  assert.match(page.badge.innerHTML, /Degraded/);
+  online = false;
+  await page.pollFast();
+  assert.match(page.badge.innerHTML, /Degraded/);
+  page.view.previewUrlActive = true;
+  await page.pollFast();
+  assert.match(page.badge.innerHTML, /Disconnected/);
+  assert.equal(page.view.previewUrlActive, false);
+  online = true;
+  await page.pollFast();
+  assert.match(page.badge.innerHTML, /Connected/);
+});
+
+test("Single bounded status read, no polling overlap, no timeout on capture commands", async () => {
+  let release;
+  const calls = [];
+  const page = pollingPage((path, init) => {
+    calls.push([path, init.signal]);
+    return new Promise(resolve => { release = () => resolve(reply({ version: "test" })); });
+  });
+  const first = page.pollFast();
+  await page.pollFast();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "/api/status");
+  assert.ok(calls[0][1] instanceof AbortSignal);
+  release();
+  await first;
+  const command = page.api("/api/camera/capture", { method: "POST" });
+  assert.equal(calls[1][1], undefined);
+  release();
+  await command;
+});
+
+test("Preview command result attaches stream without a second round trip", async () => {
+  const page = pollingPage(async () => assert.fail("unexpected follow-up request"));
+  const response = await page.action("preview", async () => ({ preview_active: true }));
+  page.updatePreview(response);
+  assert.match(page.preview.src, /^\/api\/camera\/preview\/stream/);
+  page.detachStream();
+  page.document.hidden = true;
+  page.updatePreview(response);
+  assert.equal(page.view.previewUrlActive, false);
+});
+
+test("Unchanged log cursor avoids retransmission and rendering", async () => {
+  const calls = [];
+  const page = pollingPage(async path => {
+    calls.push(path);
+    return reply(calls.length === 1 ? [{id: "abc"}] : {reset: false, entries: []});
+  });
+  vm.runInContext("globalThis.renderCount = 0; updateLogs = () => renderCount++", page);
+  await page.pollLogs();
+  await page.pollLogs();
+  assert.deepEqual(calls, ["/api/logs?limit=200", "/api/logs?limit=200&after=abc"]);
+  assert.equal(page.renderCount, 1);
+});

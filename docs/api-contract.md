@@ -35,7 +35,7 @@ Error response:
 
 ### GET `/api/status`
 
-Returns a combined application summary.
+Returns a combined application summary. The `camera`, `storage` and `timelapse` objects include the snapshots used by Control. The individual endpoints remain available.
 
 Suggested fields:
 
@@ -555,6 +555,10 @@ Suggested power status:
 ### GET `/api/logs?limit=200`
 
 Returns recent application entries, including an opaque ID for each record. The browser uses the last 200 entries.
+Without a cursor, data is an array. Supply `after=<last ID>` for an object with
+`entries` and `reset`. Append only new entries when `reset` is false. If the ID
+has expired or the service has restarted, `reset` is true and entries replace
+the local buffer. Both forms use the in-memory log, even after Clear View.
 
 Suggested entry:
 

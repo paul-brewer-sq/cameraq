@@ -72,6 +72,8 @@ def application_status():
         {
             "version": __version__,
             "camera_state": camera["state"],
+            "camera": camera,
+            "storage": storage,
             "preview_active": camera["preview_active"],
             "timelapse": timelapse,
             "active_mission": runtime.storage.active(),
@@ -103,6 +105,8 @@ def preview_stream():
 
     def generate():
         sequence = 0
+        boundary = b"--frame\r\n"
+        prefix = boundary
         while camera.preview_active:
             next_sequence, frame = camera.preview_output.wait_for_frame(sequence, timeout=2)
             if next_sequence == sequence:
@@ -110,7 +114,10 @@ def preview_stream():
             sequence = next_sequence
             if frame is None:
                 continue
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+            # Finish the part immediately, even if the next exposure is long.
+            headers = f"Content-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n"
+            yield prefix + headers.encode("ascii") + frame + b"\r\n" + boundary
+            prefix = b""
 
     response = Response(
         stream_with_context(generate()), mimetype="multipart/x-mixed-replace; boundary=frame"
@@ -419,7 +426,15 @@ def logs():
         raise CameraQError("invalid_limit", "Log limit must be an integer.", 400) from exc
     if not 1 <= limit <= 1000:
         raise CameraQError("invalid_limit", "Log limit must be between 1 and 1000.", 400)
-    return success(services().logging.recent(limit))
+    entries = services().logging.recent(limit)
+    cursor = request.args.get("after")
+    if cursor is None:
+        return success(entries)
+    # An unknown cursor means rotation, a restart, or a long absence.
+    for index in range(len(entries) - 1, -1, -1):
+        if entries[index]["id"] == cursor:
+            return success({"reset": False, "entries": entries[index + 1:]})
+    return success({"reset": True, "entries": entries})
 
 
 @api.get("/logs/full")
