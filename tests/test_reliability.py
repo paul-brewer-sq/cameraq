@@ -692,3 +692,59 @@ def test_ten_second_exposure_has_exposure_aware_watchdog_deadline(
     assert metadata["watchdog_triggered_at"] is None
     capture.shutdown()
     camera.shutdown()
+
+
+@pytest.mark.parametrize("faults,expected,skipped", [
+    (["success", "unsettled", "success", "success"], "completed", 1),
+    (["unsettled", "success", "unsettled", "success"], "completed", 2),
+    (["success"] + ["unsettled"] * 6, "failed", 4),
+])
+def test_exposure_faults_skip_slots_without_worker_restart(
+    config_service, recording_logger, faults, expected, skipped
+):
+    camera, storage, capture = make_isolated_services(
+        config_service, recording_logger, capture_actions=faults
+    )
+    try:
+        job = capture.start_timelapse(mission_name="controls", interval_seconds=0.2,
+                                      frame_count=len(faults))
+        terminal, seen = wait_for_terminal(capture)
+        m = storage.mission(job["mission_id"])
+        assert terminal["state"] == expected
+        assert "recovering_camera" not in seen and m["recovery_attempt_count"] == 0
+        assert m["stop_at"] == job["stop_at"]
+        assert m["skipped_capture_slots"] == skipped
+        failures = m["capture_failures"]
+        assert [e["slot_index"] for e in failures] == [
+            i for i, fault in enumerate(faults) if fault == "unsettled"
+        ][:skipped]
+        assert all(e["failure_kind"] == "exposure_control" for e in failures)
+        if expected == "completed":
+            assert m["captured_frames"] == len(faults) - skipped
+            assert not m["consecutive_capture_failures"]
+        else:
+            assert m["failure_code"] == "exposure_control_exhausted"
+            assert m["captured_frames"] == 1 and m["partial_preview"]
+    finally:
+        capture.shutdown()
+        camera.shutdown()
+
+
+def test_image_commit_failure_does_not_cycle_camera(config_service, recording_logger, monkeypatch):
+    camera, storage, capture = make_isolated_services(
+        config_service, recording_logger, capture_actions=["success"]
+    )
+    def disk_full(*args):
+        raise OSError("No space left on device")
+
+    try:
+        monkeypatch.setattr(storage, "commit_image", disk_full)
+        capture.start_timelapse(mission_name="write-error", interval_seconds=1, frame_count=2)
+        job, seen = wait_for_terminal(capture)
+        assert job["state"] == "failed"
+        assert job["failure_code"] == "storage_write_failed"
+        assert job["recovery_attempt_count"] == 0 and "recovering_camera" not in seen
+        assert job["captured_frames"] == 0
+    finally:
+        capture.shutdown()
+        camera.shutdown()

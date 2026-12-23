@@ -53,8 +53,10 @@ class AdaptiveExposure:
             raise ValueError("Capture interval is too short for the camera's minimum exposure.")
         self.smoothed: float | None = None
         self.next_exposure = 0.0  # Let camera AE meter the first frame.
+        self.previous_gain: float | None = None
 
-    def observe(self, image_path: Path, actual: float | None) -> dict:
+    def observe(self, image_path: Path, actual: float | None,
+                analogue_gain: float | None = None, digital_gain: float | None = None) -> dict:
         stats = scene_statistics(image_path)
         luminance = stats["luminance"]
         highlights = stats["highlight_fraction"]
@@ -68,10 +70,20 @@ class AdaptiveExposure:
         )
         before = self.next_exposure
         seed = before or actual or FALLBACK_SEED_SECONDS
+        # Express the measured light dose in equivalent shutter seconds at
+        # the preceding gain. A stable gain (including a locked high ISO)
+        # must not multiply the controller command on every frame.
+        gain = math.prod(
+            g if isinstance(g, (int, float)) and math.isfinite(g) and g > 0 else 1.0
+            for g in (analogue_gain, digital_gain)
+        )
+        measured = actual * gain / (self.previous_gain or gain) if actual else seed
+        self.previous_gain = gain
+        feedback = measured if self.target is not None else seed
         # Gradually accept a darker rendering as shutter times lengthen.
         aim = TARGET_LUMINANCE
         if self.target is not None:
-            night_weight = min(1.0, max(0.0, math.log2(seed / 0.02) / 8))
+            night_weight = min(1.0, max(0.0, math.log2(feedback / 0.02) / 8))
             aim -= 0.21 * night_weight
         error_ev = math.log2(aim / max(1 / 255, self.smoothed))
         highlight_pressure = self.target is not None and self.filtered_highlights > 0.025
@@ -83,7 +95,10 @@ class AdaptiveExposure:
                 min(MAX_STEP_EV, RESPONSE * (abs(error_ev) - DEADBAND_EV)),
                 error_ev,
             )
-        desired = seed * 2 ** step
+        # Integrate a measured increment into the fractional command. Re-seeding
+        # from a truncated shutter every frame can lose all sub-line progress.
+        # Clip the command step even when the gain changes abruptly.
+        desired = seed + min(seed, feedback) * (2 ** step - 1)
         self.next_exposure = min(self.maximum, max(self.minimum, desired))
         if not before:
             reason = "Native metering" if actual else "Meter unavailable, using seed"
@@ -98,6 +113,7 @@ class AdaptiveExposure:
         return {
             **stats,
             "controller_state": reason,
+            "feedback_exposure_seconds": feedback,
             "target_reached": (actual >= 0.98 * self.target if self.target and actual else None),
             "smoothed_luminance": round(self.smoothed, 6),
             "requested_exposure_seconds": before,

@@ -252,11 +252,18 @@ Every real-camera capture crosses a spawned camera-worker process boundary. The 
 alone owns Picamera2/libcamera, so the mission supervisor can terminate the complete
 native pipeline if a capture exceeds its exposure-aware deadline. cameraQ then enters
 `recovering_camera`, waits approximately one second, starts a clean worker, reapplies
-configuration, orientation, exposure, and preview state, and retries the same frame.
+configuration, orientation, exposure and preview state. A timeout consumes its slot.
+The replacement worker rejoins the original schedule.
 Three bounded recovery attempts are allowed. Successful recovery returns the mission to
 `running` without reusing a filename. Exhausted recovery preserves all committed JPEGs,
 ends the mission as `failed`, and queues a visibly labeled partial 1080p preview when at
 least one valid frame exists.
+
+Time-lapse exposure verification uses the measured IMX477 mode and metadata from
+the saved request. A control discrepancy on a responsive sensor skips that slot.
+Four consecutive failures at default settings end the mission. An image write error
+stops acquisition without camera restarts. See the [exposure measurements and
+recovery policy](docs/exposure-response.md) for scope and field limitations.
 
 Choose one **Start** option for each mission.
 

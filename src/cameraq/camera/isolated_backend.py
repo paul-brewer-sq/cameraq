@@ -15,6 +15,7 @@ from typing import Any
 from cameraq.config import AppConfig
 
 from .base import FrameOutput
+from .exposure import ExposureControlError, ImageStorageError
 
 
 class CameraWorkerError(RuntimeError):
@@ -411,6 +412,9 @@ class IsolatedCameraBackend:
                     f"Camera worker returned an invalid response during {command}."
                 )
             if not response.get("ok"):
+                for kind in (ExposureControlError, ImageStorageError):
+                    if response.get("error_type") == kind.__name__:
+                        raise kind(response["message"])
                 raise CameraWorkerError(
                     response.get("message") or f"Camera {command} failed.",
                     error_type=response.get("error_type", "CameraWorkerError"),

@@ -467,7 +467,11 @@ retain their normal meanings. A zero-frame user stop has `status=cancelled`,
 older metadata without them remains valid and is interpreted as not user-stopped.
 
 `capture_failures` and `recovery_attempt_details` are append-only bounded histories.
-Transient recovery uses `status=recovering_camera`; success returns it to `running`.
+A responsive worker that cannot settle the shutter records `failure_kind=exposure_control`,
+`failure_code=exposure_not_applied` and the skipped slot. After the configured retry
+budget, `exposure_control_exhausted` ends the mission. A frame write failure uses
+`storage_write_failed`. Neither condition requests camera reinitialization.
+Transient camera recovery uses `status=recovering_camera` and success returns it to `running`.
 Exhausted recovery uses `status=failed`, `failure_code=camera_recovery_exhausted`, and
 keeps `frame_capture_completed=false`. If committed frames exist,
 `partial_preview=true` and `preview_video_state` progresses from `queued` through

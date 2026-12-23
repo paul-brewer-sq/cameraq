@@ -478,7 +478,9 @@ function updateTimelapse(job) {
     cancelled: job.user_stopped
       ? ["Capture Stopped · No Frames", job.preview_video_error || "The mission stopped before any usable frames were captured."]
       : ["Capture Canceled", "The scheduled capture was canceled before it began."],
-    failed: job.partial_preview && job.preview_video_state === "completed"
+    failed: job.failure_code && job.failure_code !== "camera_recovery_exhausted"
+      ? ["Capture Failed", job.failure_message || "Check the mission log for details."]
+      : job.partial_preview && job.preview_video_state === "completed"
       ? ["Mission Ended After Camera Recovery Failed", "Partial preview available. Every successfully captured frame has been preserved."]
       : job.partial_preview
         ? ["Mission Ended After Camera Recovery Failed", "Valid frames were preserved. A partial 1080p preview is being prepared for the Library."]

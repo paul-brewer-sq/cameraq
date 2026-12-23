@@ -327,7 +327,17 @@ class CaptureService:
             return exc.code
         if isinstance(exc, TimeoutError):
             return "camera_capture_timeout"
+        if isinstance(exc, OSError):
+            # CameraService wraps device errors. Local filesystem operations
+            # (e.g. the atomic image commit) can fail independently.
+            return "storage_write_failed"
         return "capture_failed"
+
+    @classmethod
+    def _can_reopen_for(cls, exc: Exception) -> bool:
+        return cls._failure_code(exc) in {
+            "camera_capture_timeout", "mission_watchdog_timeout", "capture_failed", "camera_unavailable",
+        }
 
     @classmethod
     def _is_timeout_failure(cls, exc: Exception) -> bool:
@@ -832,6 +842,8 @@ class CaptureService:
                 capture_attempt=1,
                 recovery_attempt=None,
             )
+            if not self._can_reopen_for(exc):
+                raise
 
         retry_slot = None
         for recovery_attempt in range(1, policy.max_recovery_attempts + 1):
@@ -953,6 +965,8 @@ class CaptureService:
                     capture_attempt=recovery_attempt + 1,
                     recovery_attempt=recovery_attempt,
                 )
+                if not self._can_reopen_for(exc):
+                    raise
                 continue
 
             recovered_at = self._now_iso()
@@ -1077,14 +1091,15 @@ class CaptureService:
             "failure_kind": (
                 "timeout"
                 if watchdog_timeout or self._is_timeout_failure(exc)
-                else "exception"
+                else "exposure_control" if failure_code == "exposure_not_applied"
+                else "storage" if failure_code.startswith("storage_") else "exception"
             ),
             "message": str(exc),
             "capture_timeout_seconds": round(timeout_seconds, 3),
             "watchdog_triggered_at": self._watchdog_triggered_at,
         }
         self._last_capture_failure_was_timeout = failure["failure_kind"] == "timeout"
-        if self._last_capture_failure_was_timeout and current.get("mission_type") == "timelapse":
+        if failure["failure_kind"] in {"timeout", "exposure_control"} and current.get("mission_type") == "timelapse":
             # The failed slot was reserved before invoking the camera.
             with self._lock:
                 failure["slot_index"] = self._status["next_capture_slot_index"] - 1
@@ -1107,6 +1122,7 @@ class CaptureService:
             self._status["recovery_message"] = (
                 "Camera timeout detected"
                 if watchdog_timeout or self._is_timeout_failure(exc)
+                else "Exposure did not settle. Slot skipped." if failure_code == "exposure_not_applied"
                 else "Camera capture failure detected"
             )
         self._logger.error(
@@ -1838,7 +1854,9 @@ class CaptureService:
         }
         try:
             if controller:
-                reading.update(controller.observe(image_path, actual))
+                reading.update(controller.observe(
+                    image_path, actual, result.get("analogue_gain"), result.get("digital_gain")
+                ))
             else:
                 reading.update(scene_statistics(image_path))
         except (OSError, ValueError) as exc:
@@ -1868,6 +1886,11 @@ class CaptureService:
             "analogue_gain": result.get("analogue_gain"),
             "digital_gain": result.get("digital_gain"),
             "settling_frames_discarded": result.get("settling_frames_discarded"),
+            "submitted_exposure_us": result.get("submitted_exposure_us"),
+            "exposure_verification": result.get("exposure_verification"),
+            "frame_duration_us": result.get("frame_duration_us"),
+            "sensor_timestamp_ns": result.get("sensor_timestamp_ns"),
+            "settling_seconds": result.get("settling_seconds"),
             "capture_processing_seconds": round(elapsed, 6),
             "controller_active": active,
             "nighttime_target_seconds": controller.target if controller else None,
@@ -1949,12 +1972,29 @@ class CaptureService:
                 capture_timeout = self._capture_timeout_seconds(frame_exposure)
                 self._set_expected_progress_deadline(target, capture_timeout)
                 capture_started = self._monotonic()
-                result = self._capture_frame(
-                    timelapse=True,
-                    exposure_time_seconds=frame_exposure,
-                    ceiling=controller.target if adaptive_frame else None,
-                    settings=settings,
-                )
+                try:
+                    result = self._capture_frame(
+                        timelapse=True,
+                        exposure_time_seconds=frame_exposure,
+                        ceiling=controller.target if adaptive_frame else None,
+                        settings=settings,
+                    )
+                except CameraQError as exc:
+                    if exc.code != "exposure_not_applied":
+                        raise
+                    # Bound repeated control failures without reopening a responsive
+                    # camera. Only an actual saved frame resets this streak.
+                    with self._lock:
+                        streak = self._status["consecutive_capture_failures"]
+                        if streak > self._config.get().reliability.max_recovery_attempts:
+                            raise CameraQError(
+                                "exposure_control_exhausted",
+                                f"Exposure controls failed {streak} consecutive times. {exc}", 500,
+                            ) from exc
+                        self._skip_missed_slots_locked(settings)
+                        self._status["state"] = "running"
+                        self._storage.update_active(status="running")
+                    continue
                 slot_index = result.get("retry_slot", slot_index)
                 elapsed = self._monotonic() - capture_started
                 with self._lock:
@@ -1966,6 +2006,8 @@ class CaptureService:
                         "frame_number"
                     ]
                     self._status["consecutive_capture_failures"] = 0
+                    if self._status.get("recovery_message") == "Exposure did not settle. Slot skipped.":
+                        self._status["recovery_message"] = None
                 self._record_exposure(
                     controller if adaptive_frame else None, result,
                     frame_exposure, elapsed, slot_index, settings,
@@ -1976,8 +2018,16 @@ class CaptureService:
                     slot_index,
                 )
         except _MissionDurationReached:
-            terminal_state = "completed"
-            completion_reason = "scheduled_duration_reached"
+            if (not self._status["captured_frames"] and self._status["capture_failures"]
+                    and self._status["capture_failures"][-1]["failure_kind"] == "exposure_control"):
+                failed = True
+                terminal_state = "failed"
+                completion_reason = "capture_error"
+                failure_code = "exposure_not_applied"
+                failure_message = "No usable exposure before the capture deadline."
+            else:
+                terminal_state = "completed"
+                completion_reason = "scheduled_duration_reached"
         except _CaptureCancelled:
             if self._shutdown_event.is_set():
                 terminal_state = "cancelled"
@@ -1996,7 +2046,10 @@ class CaptureService:
                     error=failure_message,
                     failure_code=failure_code,
                     failure_message=failure_message,
-                    recovery_message="Mission ended after camera recovery failed",
+                    recovery_message=(
+                        "Mission ended after camera recovery failed"
+                        if failure_code == "camera_recovery_exhausted" else failure_message
+                    ),
                 )
             self._storage.record_error(f"{failure_code}: {failure_message}")
             self._logger.exception("Time-lapse failed: %s", exc)

@@ -13,6 +13,9 @@ from PIL import Image
 from cameraq.config import AppConfig
 
 from .base import FrameOutput
+from .exposure import (
+    MIN_FRAME_US, SHORT_LIMIT_US, ExposureControlError, ImageStorageError, matches_exposure, valid_exposure,
+)
 from .orientation import apply_pillow_orientation, transform_flags
 
 
@@ -22,7 +25,9 @@ EXPOSURE_SETTLE_MINIMUM_SECONDS = 3.0
 EXPOSURE_SETTLE_FRAME_MULTIPLIER = 4.0
 EXPOSURE_TOLERANCE_RATIO = 0.02
 EXPOSURE_TOLERANCE_MINIMUM_MICROSECONDS = 1_000
-IMX477_FULL_RES_LINE_US = 28  # Rounded up from the measured 27–28 µs step.
+# Changed live controls were visible on the tenth returned short request.
+# A cold start applies controls before streaming and has no preview backlog.
+LIVE_SHORT_BACKLOG = 9
 
 
 class OrientedPreviewOutput(io.BufferedIOBase):
@@ -57,6 +62,9 @@ class Picamera2Backend:
         self._software_orientation = False
         self._config: AppConfig | None = None
         self._info: dict[str, Any] = {}
+        self._full_imx477 = False
+        self._last_timestamp = None
+        self._live_change = False
         self._exposure_time_seconds = 0.0
 
     def initialize(self, config: AppConfig) -> None:
@@ -114,6 +122,14 @@ class Picamera2Backend:
             (max(1, exposure_control[0]) / 1e6, exposure_control[1] / 1e6)
             if exposure_control else None
         )
+        durations = getattr(self._camera, "camera_controls", {}).get("FrameDurationLimits")
+        self._full_imx477 = bool(
+            properties.get("Model") == "imx477" and raw.get("size") == (4056, 3040)
+            and exposure_control and exposure_control[0] == 110
+            and durations and durations[0] == MIN_FRAME_US
+        )
+        self._last_timestamp = None
+        self._live_change = False
         self._info = {
             "available": True,
             "backend": "picamera2",
@@ -231,15 +247,12 @@ class Picamera2Backend:
 
     def _capture_metered_request(self, path: Path, ceiling: float | None) -> dict[str, Any] | None:
         target = round(self._exposure_time_seconds * 1e6)
-        # Short exposures need tighter tolerances than the legacy still path.
-        tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
-        # Reapplying a native IMX477 reading can round down one line. Only
-        # account for that shortfall, keeping the upper bound and ceiling intact.
-        line_us = 0
-        if self._info.get("model") == "imx477" and self._config is not None:
-            image = self._config.image
-            if (image.width, image.height) == (4056, 3040):
-                line_us = IMX477_FULL_RES_LINE_US
+        backlog = LIVE_SHORT_BACKLOG if (
+            self._full_imx477 and self._live_change and 0 < target <= SHORT_LIMIT_US
+        ) else 0
+        self._live_change = False
+        began = time.monotonic()
+        valid_requests = 0
         deadline = time.monotonic() + max(
             EXPOSURE_SETTLE_MINIMUM_SECONDS,
             self._exposure_time_seconds * EXPOSURE_SETTLE_FRAME_MULTIPLIER,
@@ -254,38 +267,60 @@ class Picamera2Backend:
                 self._stage("reading exposure metadata")
                 metadata = request.get_metadata()
                 observed = metadata.get("ExposureTime")
-                if maximum_us is not None and (observed is None or observed > maximum_us):
+                timestamp = metadata.get("SensorTimestamp")
+                if not valid_exposure(observed) or (timestamp is not None and (
+                    not valid_exposure(timestamp) or
+                    (self._last_timestamp is not None and timestamp <= self._last_timestamp)
+                )):
+                    discarded += 1
+                    continue
+                if timestamp is not None:
+                    self._last_timestamp = timestamp
+                valid_requests += 1
+                if maximum_us is not None and observed > maximum_us:
                     # Even the initial AE frame must respect a short operator target.
                     if not target:
                         target = maximum_us
-                        tolerance = max(25, round(target * EXPOSURE_TOLERANCE_RATIO))
                         self._apply_exposure_controls(ceiling)
+                        if self._full_imx477 and target <= SHORT_LIMIT_US:
+                            backlog = discarded + 1 + LIVE_SHORT_BACKLOG
                     discarded += 1
                     continue
-                if target and (
-                    observed is None
-                    or not target - max(tolerance, line_us) <= observed <= target + tolerance
-                ):
+                if discarded < backlog or not matches_exposure(target, observed, self._full_imx477):
                     discarded += 1
                     continue
+                verified_after = time.monotonic() - began
                 self._stage(f"saving JPEG actual_us={observed} discarded={discarded}")
-                if self._software_orientation:
-                    image = apply_pillow_orientation(
-                        request.make_image("main"), self._config.orientation
-                    )
-                    image.save(path, format="JPEG", quality=self._config.image.jpeg_quality)
-                else:
-                    request.save("main", str(path), format="jpeg")
+                try:
+                    if self._software_orientation:
+                        image = apply_pillow_orientation(
+                            request.make_image("main"), self._config.orientation
+                        )
+                        image.save(path, format="JPEG", quality=self._config.image.jpeg_quality)
+                    else:
+                        request.save("main", str(path), format="jpeg")
+                except OSError as exc:
+                    raise ImageStorageError(str(exc)) from exc
                 return {
                     "actual_exposure_seconds": observed / 1e6 if observed else None,
                     "analogue_gain": metadata.get("AnalogueGain"),
                     "digital_gain": metadata.get("DigitalGain"),
                     "settling_frames_discarded": discarded,
+                    "submitted_exposure_us": target or None,
+                    "exposure_verification": (
+                        "native" if not target else "exact" if target == observed
+                        else "sensor_quantized" if self._full_imx477 and target <= SHORT_LIMIT_US
+                        else "within_tolerance"
+                    ),
+                    "frame_duration_us": metadata.get("FrameDuration"),
+                    "sensor_timestamp_ns": timestamp,
+                    "settling_seconds": round(verified_after, 6),
                 }
             finally:
                 self._stage(f"releasing request actual_us={observed} discarded={discarded}")
                 request.release()
-        raise RuntimeError(
+        error = ExposureControlError if valid_requests else RuntimeError
+        raise error(
             f"Camera did not settle at requested exposure {target} us. "
             f"Last observed {observed} us, discarded {discarded} requests."
         )
@@ -293,6 +328,8 @@ class Picamera2Backend:
     def set_exposure(self, exposure_time_seconds: float) -> None:
         if self._camera is None or self._config is None:
             raise RuntimeError("Picamera2 has not been initialized.")
+        if self._started and exposure_time_seconds != self._exposure_time_seconds:
+            self._live_change = True
         self._apply_exposure_controls(exposure_time_seconds)
         self._exposure_time_seconds = float(exposure_time_seconds)
 

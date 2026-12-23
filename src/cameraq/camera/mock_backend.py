@@ -165,6 +165,9 @@ class FaultInjectingMockCameraBackend(MockCameraBackend):
     def _perform_fault(action: str, operation: str) -> None:
         if action == "success":
             return
+        if action == "unsettled":
+            from .exposure import ExposureControlError
+            raise ExposureControlError("Injected exposure mismatch")
         if action == "exception":
             raise RuntimeError(f"Injected {operation} failure")
         if action == "hang":

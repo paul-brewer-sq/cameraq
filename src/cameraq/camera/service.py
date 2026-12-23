@@ -8,6 +8,7 @@ from cameraq.config import AppConfig
 from cameraq.errors import CameraQError, CameraUnavailableError, StateConflictError
 
 from .base import CameraBackend
+from .exposure import ExposureControlError, ImageStorageError
 from .isolated_backend import CameraWorkerExited, CameraWorkerTimeout
 from .preview import PreviewOutput
 
@@ -252,6 +253,11 @@ class CameraService:
                         "Automatic exposure could not be restored after still capture: %s"
                     )
 
+            if isinstance(capture_error, ExposureControlError):
+                # The worker is responsive. The mission owns the next scheduled slot.
+                raise CameraQError("exposure_not_applied", str(capture_error), 500) from capture_error
+            if isinstance(capture_error, ImageStorageError):
+                raise CameraQError("storage_write_failed", str(capture_error), 500) from capture_error
             if capture_error is not None:
                 self._record_worker_failure(capture_error)
                 with self._state_lock:

@@ -266,7 +266,11 @@ def test_timelapse_saves_settled_request_and_its_metadata(config_service, tmp_pa
         camera.capture_request.side_effect = requests
         backend.set_exposure(requested)
         result = backend.capture_timelapse_file(tmp_path / "test.jpg", ceiling=ceiling)
-        assert result == {
+        assert result["submitted_exposure_us"] == (round((requested or ceiling) * 1e6) if requested or ceiling else None)
+        assert result["settling_seconds"] >= 0
+        assert result["exposure_verification"] == ("native" if not requested and not ceiling else
+            "exact" if observed[-1] == result["submitted_exposure_us"] else "within_tolerance")
+        assert {k: result[k] for k in ("actual_exposure_seconds", "analogue_gain", "digital_gain", "settling_frames_discarded")} == {
             "actual_exposure_seconds": observed[-1] / 1e6,
             "analogue_gain": 1.25, "digital_gain": 1.1,
             "settling_frames_discarded": len(requests) - 1,
@@ -287,10 +291,12 @@ def test_imx477_short_exposure_round_trip(config_service, tmp_path):
     from unittest.mock import Mock
 
     config = config_service.get()
-    for target, actual in ((525, 497), (607, 580), (1022, 994), (1050, 1022)):
+    for target, actual in ((334, 303), (525, 497), (607, 580), (1022, 994), (1050, 1022)):
         backend = Picamera2Backend()
         backend._config = replace(config, image=replace(config.image, width=4056, height=3040))
         backend._info = {"model": "imx477"}
+        backend._full_imx477 = True
+        backend._exposure_time_seconds = target / 1e6
         backend._started = True
         camera = backend._camera = Mock()
         requests = [Mock() for _ in range(4)]

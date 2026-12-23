@@ -73,3 +73,39 @@ def test_v2_highlight_guard_responds_to_channel_clipping(tmp_path):
     assert row["adjustment_ev"] < 0
     with pytest.raises(ValueError):
         AdaptiveExposure(45, (0.001, 1), target=15)
+
+
+def test_measured_feedback_crosses_missing_lines_and_reverses(tmp_path):
+    from cameraq.camera.exposure import short_exposures
+    path = tmp_path / "transition.png"
+    camera = AdaptiveExposure(20, (0.00011, 694), target=11)
+    camera.next_exposure = 0.000304
+    for level, direction in [(12, 1), (210, -1)] * 3:
+        Image.new("L", (120, 80), level).save(path)
+        actuals = []
+        for _ in range(60):
+            requested = round(camera.next_exposure * 1e6)
+            actual = short_exposures(requested)[1]
+            result = camera.observe(path, actual / 1e6, 1.0, 1.01)
+            assert abs(result["adjustment_ev"]) <= 0.100001
+            actuals.append(actual)
+            if (direction > 0 and actual >= 552) or (direction < 0 and actual <= 221):
+                break
+        assert min(actuals) <= 303 and max(actuals) >= 359
+        assert (actuals[-1] - actuals[0]) * direction > 0
+
+
+def test_gain_and_actual_change_step_without_deadband_drift(tmp_path):
+    path = tmp_path / "feedback.png"
+    Image.new("L", (80, 60), 12).save(path)
+    adaptive = AdaptiveExposure(20, (0.00011, 694), target=11)
+    adaptive.observe(path, 0.000334, 2, 1.1)
+    row = adaptive.observe(path, 0.000303, 1, 1.0)
+    feedback = 0.000303 / 2.2
+    assert row["feedback_exposure_seconds"] == pytest.approx(feedback)
+    assert row["next_exposure_seconds"] == pytest.approx(0.000334 + feedback * (2 ** 0.1 - 1))
+    Image.new("L", (80, 60), 82).save(path)
+    adaptive.smoothed = 0.32
+    before = adaptive.next_exposure
+    for _ in range(20):
+        assert adaptive.observe(path, 0.000303, 1, 1.0)["next_exposure_seconds"] == before
