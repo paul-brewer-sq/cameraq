@@ -74,9 +74,13 @@ The same mechanism affects other bins. A 31 µs allowance would still reject
 - Keep the original command. Resubmitting a rounded reading can shorten it again.
   Match either the nominal or twice-truncated whole-line response through
   84,727 µs in the profiled mode. The measured mapping alone is insufficient to
-  infer that a queued frame is current. Discard the first nine requests after a
-  changed short manual command on a running stream. Reject repeated or older
-  sensor timestamps when present. Use the same request for the JPEG and metadata.
+  infer that a queued frame is current. On an already running stream, discard
+  nine requests after a changed fixed shutter through the measured 100 ms
+  live range. For example, changing 84,727 to 84,728 µs returned nine queued
+  84,699 µs readings before 84,727 µs. Both fit the new integration margin.
+  Fresh starts have no preview backlog. Longer streaming changes have no
+  measured fixed queue depth. Reject repeated or older sensor timestamps
+  when present. Use the same request for the JPEG and metadata.
 - With longer fixed frame limits through 15 s, bound downward error using the
   [22-line integration margin and long-exposure shifts](https://github.com/raspberrypi/libcamera/blob/main/src/ipa/rpi/cam_helper/cam_helper_imx477.cpp),
   two conversion lines and one shifted quantum, capped at 2%. Other modes and

@@ -77,6 +77,22 @@ def test_stale_after_live_change_and_strict_ceiling(config_service, tmp_path):
         req.release.assert_called_once()
 
 
+@pytest.mark.parametrize("target,queued,settled", [
+    (84728, 84699, 84727),  # Live 84727 -> 84728 from the ascending sweep.
+    (100000, 99350, 99373),  # Inside the margin at the upper live sweep limit.
+])
+def test_live_queue_at_frame_duration_boundary(config_service, tmp_path, target, queued, settled):
+    assert matches_exposure(target, queued, True)
+    observations = [(queued, i) for i in range(1, 10)] + [(settled, 10)]
+    backend, requests = metered_backend(config_service, target, observations, live=True)
+    result = backend.capture_timelapse_file(tmp_path / "frame.jpg")
+    assert result["actual_exposure_seconds"] == settled / 1e6
+    assert result["settling_frames_discarded"] == 9
+    for request in requests[:-1]:
+        request.save.assert_not_called()
+    requests[-1].save.assert_called_once()
+
+
 def test_mismatched_controls_bounded(config_service, tmp_path, monkeypatch):
     b, requests = metered_backend(config_service, 334, [(1000, i) for i in range(1, 5)])
     ticks = iter([0, 0, 0.5, 1.5, 2.5, 3.5])

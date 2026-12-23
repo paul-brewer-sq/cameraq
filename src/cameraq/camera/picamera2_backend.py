@@ -25,9 +25,12 @@ EXPOSURE_SETTLE_MINIMUM_SECONDS = 3.0
 EXPOSURE_SETTLE_FRAME_MULTIPLIER = 4.0
 EXPOSURE_TOLERANCE_RATIO = 0.02
 EXPOSURE_TOLERANCE_MINIMUM_MICROSECONDS = 1_000
-# Changed live controls were visible on the tenth returned short request.
-# A cold start applies controls before streaming and has no preview backlog.
-LIVE_SHORT_BACKLOG = 9
+# The live sweep through 100 ms took up to ten returns to reflect a change.
+# This includes the transition out of the minimum frame duration, where a
+# queued shutter can already be inside the new integration margin. A cold
+# start applies controls before streaming and has no preview backlog.
+LIVE_SWEEP_MAX_US = 100_000
+LIVE_BACKLOG = 9
 
 
 class OrientedPreviewOutput(io.BufferedIOBase):
@@ -247,8 +250,8 @@ class Picamera2Backend:
 
     def _capture_metered_request(self, path: Path, ceiling: float | None) -> dict[str, Any] | None:
         target = round(self._exposure_time_seconds * 1e6)
-        backlog = LIVE_SHORT_BACKLOG if (
-            self._full_imx477 and self._live_change and 0 < target <= SHORT_LIMIT_US
+        backlog = LIVE_BACKLOG if (
+            self._full_imx477 and self._live_change and 0 < target <= LIVE_SWEEP_MAX_US
         ) else 0
         self._live_change = False
         began = time.monotonic()
@@ -282,8 +285,8 @@ class Picamera2Backend:
                     if not target:
                         target = maximum_us
                         self._apply_exposure_controls(ceiling)
-                        if self._full_imx477 and target <= SHORT_LIMIT_US:
-                            backlog = discarded + 1 + LIVE_SHORT_BACKLOG
+                        if self._full_imx477 and target <= LIVE_SWEEP_MAX_US:
+                            backlog = discarded + 1 + LIVE_BACKLOG
                     discarded += 1
                     continue
                 if discarded < backlog or not matches_exposure(target, observed, self._full_imx477):
